@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 # Allow running directly as `python scripts/extract_one.py`
@@ -13,7 +15,26 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from harmony_memory.extractor import extract_conversation
 from harmony_memory.gate import apply_extraction_run
-from harmony_memory.store import FactStore
+from harmony_memory.store import FactStore, parse_iso
+
+
+def _run_one(store: FactStore, conv: dict) -> tuple[object, object]:
+    user_id = conv["user_id"]
+    started_at = conv["started_at"]
+    existing = store.get_all_facts(user_id)
+    extraction = extract_conversation(
+        messages=conv["messages"],
+        existing_facts=existing,
+        started_at=started_at,
+    )
+    report = apply_extraction_run(
+        store=store,
+        user_id=user_id,
+        conversation_id=conv["conversation_id"],
+        started_at=started_at,
+        extraction=extraction,  # type: ignore[arg-type]
+    )
+    return extraction, report
 
 
 def main() -> int:
@@ -25,9 +46,14 @@ def main() -> int:
         help="Path to conversations.jsonl (default: conversations.jsonl)",
     )
     parser.add_argument(
+        "--with-history",
+        action="store_true",
+        help="First process all earlier conversations for the same user in start-time order",
+    )
+    parser.add_argument(
         "--show",
         action="store_true",
-        help="Print stored facts after running (off by default)",
+        help="Print extractor candidates and stored facts after running (off by default)",
     )
     args = parser.parse_args()
 
@@ -36,17 +62,14 @@ def main() -> int:
         print(f"Input file not found: {jsonl_path}", file=sys.stderr)
         return 1
 
-    target = None
+    all_convs: list[dict] = []
     with jsonl_path.open("r", encoding="utf-8") as fh:
         for line in fh:
             line = line.strip()
-            if not line:
-                continue
-            row = json.loads(line)
-            if row.get("conversation_id") == args.conversation_id:
-                target = row
-                break
+            if line:
+                all_convs.append(json.loads(line))
 
+    target = next((c for c in all_convs if c.get("conversation_id") == args.conversation_id), None)
     if target is None:
         print(f"Conversation not found: {args.conversation_id}", file=sys.stderr)
         return 1
@@ -55,23 +78,30 @@ def main() -> int:
         db_path = str(Path(tmpdir) / "throwaway.db")
         store = FactStore(db_path)
         try:
-            user_id = target["user_id"]
-            started_at = target["started_at"]
-            existing = store.get_all_facts(user_id)
+            if args.with_history:
+                target_dt = parse_iso(target["started_at"])
+                prior = [
+                    c for c in all_convs
+                    if c["user_id"] == target["user_id"]
+                    and c["conversation_id"] != target["conversation_id"]
+                    and parse_iso(c["started_at"]) <= target_dt
+                ]
+                prior.sort(key=lambda c: parse_iso(c["started_at"]))
+                for conv in prior:
+                    _run_one(store, conv)
+                    time.sleep(4.0)
 
-            extraction = extract_conversation(
-                messages=target["messages"],
-                existing_facts=existing,
-                started_at=started_at,
-            )
-            report = apply_extraction_run(
-                store=store,
-                user_id=user_id,
-                conversation_id=target["conversation_id"],
-                started_at=started_at,
-                extraction=extraction,  # type: ignore[arg-type]
-            )
+            extraction, report = _run_one(store, target)
 
+            if args.show:
+                print("=== Extractor Output ===")
+                if extraction is None:
+                    print("null (invalid or failed)")
+                else:
+                    print(json.dumps(dataclasses.asdict(extraction), indent=2, ensure_ascii=False))
+                print()
+
+            print("=== Gate Report ===")
             print(
                 json.dumps(
                     {
@@ -93,12 +123,13 @@ def main() -> int:
             )
 
             if args.show:
-                facts = store.get_all_facts(user_id)
-                print(f"\nStored facts ({len(facts)}):")
+                facts = store.get_all_facts(target["user_id"])
+                print(f"\n=== Stored Facts ({len(facts)}) ===")
                 for f in facts:
                     print(
-                        f"- [{f.id}] ({f.scope}, key={f.key}, sensitive={f.sensitive}, "
-                        f"consent={f.consent}, origin={f.origin}, expires_at={f.expires_at}): {f.text}"
+                        f"- [{f.id}] ({f.scope}, key={f.key}, subject={f.subject}, "
+                        f"sensitive={f.sensitive}, consent={f.consent}, origin={f.origin}, "
+                        f"expires_at={f.expires_at}): {f.text}"
                     )
         finally:
             store.close()

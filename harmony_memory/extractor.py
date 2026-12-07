@@ -3,21 +3,16 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from pathlib import Path
 from typing import Any, Optional
 
 from . import llm
-from .config import (
-    ALLOWED_ACTIONS,
-    ALLOWED_KEYS,
-    ALLOWED_KEYS_SET,
-    ALLOWED_ORIGINS,
-    ALLOWED_SCOPES,
-    CONSENT_VALUES,
-    SENSITIVE_VALUES,
-)
+from .config import ALLOWED_KEYS
 from .models import CandidateAction, ExtractionOutput, Fact
+
+logger = logging.getLogger("harmony_memory.extractor")
 
 _PROMPT_PATH = Path(__file__).resolve().parent.parent / "prompts" / "extractor.md"
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*\n?(.*?)\n?```\s*$", re.DOTALL | re.IGNORECASE)
@@ -34,7 +29,7 @@ def build_extractor_user_prompt(
     existing_facts: list[Fact],
     started_at: str,
 ) -> str:
-    """Build the user message for the extractor with now, existing facts (with ids), and transcript."""
+    """Build the user message with now, existing facts (with ids), and JSON transcript."""
     facts_payload = [
         {
             "id": f.id,
@@ -47,21 +42,20 @@ def build_extractor_user_prompt(
         for f in existing_facts
     ]
 
-    transcript_lines: list[str] = []
+    transcript_payload: list[dict[str, str]] = []
     for msg in messages:
         role = msg.get("role", "")
         content = msg.get("content", "")
-        if role == "user":
-            transcript_lines.append(f"[USER]: {content}")
-        elif role == "assistant":
-            transcript_lines.append(f"[ASSISTANT (context only)]: {content}")
+        if role == "assistant":
+            labeled_role = "assistant (context only)"
         else:
-            transcript_lines.append(f"[{role.upper()}]: {content}")
+            labeled_role = role
+        transcript_payload.append({"role": labeled_role, "content": content})
 
     return (
         f"now: {started_at}\n\n"
         f"existing_facts:\n{json.dumps(facts_payload, ensure_ascii=False, indent=2)}\n\n"
-        f"transcript:\n" + "\n".join(transcript_lines)
+        f"transcript:\n{json.dumps(transcript_payload, ensure_ascii=False, indent=2)}"
     )
 
 
@@ -75,7 +69,7 @@ def strip_code_fences(raw: str) -> str:
 
 
 def parse_extraction_json(raw: str) -> Optional[ExtractionOutput]:
-    """Parse and validate raw LLM text into ExtractionOutput; return None on any error."""
+    """Parse top-level JSON shape into ExtractionOutput; leave label validation to the gate."""
     cleaned = strip_code_fences(raw)
     try:
         data = json.loads(cleaned)
@@ -98,7 +92,7 @@ def parse_extraction_json(raw: str) -> Optional[ExtractionOutput]:
 
     candidates: list[CandidateAction] = []
     for item in raw_candidates:
-        parsed = _parse_candidate(item)
+        parsed = _parse_candidate_shape(item)
         if parsed is None:
             return None
         candidates.append(parsed)
@@ -110,71 +104,35 @@ def parse_extraction_json(raw: str) -> Optional[ExtractionOutput]:
     )
 
 
-def _parse_candidate(item: Any) -> Optional[CandidateAction]:
+def _parse_candidate_shape(item: Any) -> Optional[CandidateAction]:
+    """Validate only that each candidate is a dict with an action string.
+
+    Missing or invalid labels (sensitive, consent, scope, origin, etc.) are passed
+    through as None/raw so the gate drops them individually without failing the run.
+    """
     if not isinstance(item, dict):
         return None
 
     action = item.get("action")
-    if action not in ALLOWED_ACTIONS:
+    if not isinstance(action, str):
         return None
 
-    target_id = item.get("target_id")
-    if target_id is not None and not isinstance(target_id, str):
-        return None
-
-    if action == "delete":
-        if not target_id:
-            return None
-        return CandidateAction(action="delete", target_id=target_id)
-
-    if action == "replace" and not target_id:
-        return None
-
-    text = item.get("text")
-    subject = item.get("subject")
-    key = item.get("key")
-    scope = item.get("scope")
-    topics = item.get("topics", [])
-    sensitive = item.get("sensitive", "none")
-    consent = item.get("consent", "none")
-    origin = item.get("origin")
-    expires_at = item.get("expires_at")
-    correction = item.get("correction", False)
-
-    if not isinstance(text, str) or not text.strip():
-        return None
-    if not isinstance(subject, str) or not subject.strip():
-        return None
-    if key is not None and key not in ALLOWED_KEYS_SET:
-        return None
-    if scope not in ALLOWED_SCOPES:
-        return None
-    if not isinstance(topics, list) or any(not isinstance(t, str) for t in topics):
-        return None
-    if sensitive not in SENSITIVE_VALUES:
-        return None
-    if consent not in CONSENT_VALUES:
-        return None
-    if origin not in ALLOWED_ORIGINS:
-        return None
-    if expires_at is not None and not isinstance(expires_at, str):
-        return None
-    if not isinstance(correction, bool):
-        return None
+    raw_topics = item.get("topics", [])
+    topics = tuple(raw_topics) if isinstance(raw_topics, list) else raw_topics
 
     return CandidateAction(
         action=action,
-        target_id=target_id,
-        text=text,
-        subject=subject,
-        key=key,
-        scope=scope,
-        topics=tuple(t.strip() for t in topics if t.strip()),
-        sensitive=sensitive,
-        consent=consent,
-        origin=origin,
-        expires_at=expires_at,
-        correction=correction,
+        target_id=item.get("target_id"),
+        text=item.get("text"),
+        subject=item.get("subject"),
+        key=item.get("key"),
+        scope=item.get("scope"),
+        topics=topics,
+        sensitive=item.get("sensitive"),
+        consent=item.get("consent"),
+        origin=item.get("origin"),
+        expires_at=item.get("expires_at"),
+        correction=item.get("correction", False),
     )
 
 
@@ -183,9 +141,10 @@ def extract_conversation(
     existing_facts: list[Fact],
     started_at: str,
 ) -> Optional[ExtractionOutput]:
-    """Run the extractor once (with 1 retry on invalid JSON/schema).
+    """Run the extractor once (with 1 retry on invalid JSON/shape).
 
-    Returns None if both attempts fail so the gate leaves the conversation unprocessed.
+    Returns None on invalid output or provider failure so the gate leaves the
+    conversation unprocessed. Logs only the error type on provider failure.
     """
     system_prompt = load_extractor_system_prompt()
     user_prompt = build_extractor_user_prompt(messages, existing_facts, started_at)
@@ -198,7 +157,12 @@ def extract_conversation(
                 + "\n\nIMPORTANT: Your previous response was not valid JSON matching the schema. "
                 "Output ONLY the raw JSON object with no markdown or extra text."
             )
-        raw = llm.complete(system_prompt, prompt_to_send)
+        try:
+            raw = llm.complete(system_prompt, prompt_to_send)
+        except Exception as exc:
+            logger.error("extractor_failed error_type=%s", type(exc).__name__)
+            return None
+
         parsed = parse_extraction_json(raw)
         if parsed is not None:
             return parsed

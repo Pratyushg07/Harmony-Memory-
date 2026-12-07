@@ -31,12 +31,12 @@ class CandidateAction:
     subject: Optional[str] = None
     key: Optional[str] = None
     scope: Optional[str] = None
-    topics: tuple[str, ...] = ()
-    sensitive: str = "none"
-    consent: str = "none"
+    topics: object = ()
+    sensitive: Optional[str] = None
+    consent: Optional[str] = None
     origin: Optional[str] = None
     expires_at: Optional[str] = None
-    correction: bool = False
+    correction: object = False
 
 
 @dataclass(frozen=True)

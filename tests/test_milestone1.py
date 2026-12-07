@@ -10,8 +10,16 @@ from datetime import timezone
 from pathlib import Path
 
 from harmony_memory.gate import apply_extraction_run
-from harmony_memory.models import CandidateAction, ExtractionOutput
+from harmony_memory.models import CandidateAction as _BaseCandidateAction, ExtractionOutput
 from harmony_memory.store import FactStore, parse_iso, select_facts_for_prompt
+
+
+def CandidateAction(*args, **kwargs):  # type: ignore[no-untyped-def]
+    """Test helper defaulting sensitive/consent to 'none' for Milestone 1 fixtures."""
+    if kwargs.get("action") != "delete" and (not args or args[0] != "delete"):
+        kwargs.setdefault("sensitive", "none")
+        kwargs.setdefault("consent", "none")
+    return _BaseCandidateAction(*args, **kwargs)
 
 
 class TestMilestone1(unittest.TestCase):
