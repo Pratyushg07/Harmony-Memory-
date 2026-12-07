@@ -90,12 +90,9 @@ def parse_extraction_json(raw: str) -> Optional[ExtractionOutput]:
     ):
         return None
 
-    candidates: list[CandidateAction] = []
-    for item in raw_candidates:
-        parsed = _parse_candidate_shape(item)
-        if parsed is None:
-            return None
-        candidates.append(parsed)
+    # Only the top-level shape can fail the run. Every candidate, however malformed,
+    # becomes a CandidateAction so the gate can drop it on its own.
+    candidates = [_parse_candidate_shape(item) for item in raw_candidates]
 
     return ExtractionOutput(
         speaker_is_other=speaker_is_other,
@@ -104,33 +101,46 @@ def parse_extraction_json(raw: str) -> Optional[ExtractionOutput]:
     )
 
 
-def _parse_candidate_shape(item: Any) -> Optional[CandidateAction]:
-    """Validate only that each candidate is a dict with an action string.
+def _label(value: Any) -> Optional[str]:
+    """Return a label value if it is a string, else None (None is never a valid label)."""
+    return value if isinstance(value, str) else None
 
-    Missing or invalid labels (sensitive, consent, scope, origin, etc.) are passed
-    through as None/raw so the gate drops them individually without failing the run.
+
+def _key_label(value: Any) -> Optional[str]:
+    """Keep None (no key) and strings; map any other type to "", which no allowed key matches.
+
+    Mapping to None instead would turn a bad key into "no key" and let the candidate through.
+    """
+    if value is None or isinstance(value, str):
+        return value
+    return ""
+
+
+def _parse_candidate_shape(item: Any) -> CandidateAction:
+    """Turn any candidate into a CandidateAction without ever failing the run.
+
+    Nothing is defaulted. A non-object item, or a missing or invalid label (action,
+    sensitive, consent, scope, origin, key), is passed on as None or an unmatchable
+    value so the gate drops that one candidate and keeps the rest. Label values are
+    always str or None so the gate's set-membership checks cannot raise.
     """
     if not isinstance(item, dict):
-        return None
-
-    action = item.get("action")
-    if not isinstance(action, str):
-        return None
+        return CandidateAction(action=None)  # type: ignore[arg-type]
 
     raw_topics = item.get("topics", [])
     topics = tuple(raw_topics) if isinstance(raw_topics, list) else raw_topics
 
     return CandidateAction(
-        action=action,
+        action=_label(item.get("action")),  # type: ignore[arg-type]
         target_id=item.get("target_id"),
         text=item.get("text"),
         subject=item.get("subject"),
-        key=item.get("key"),
-        scope=item.get("scope"),
+        key=_key_label(item.get("key")),
+        scope=_label(item.get("scope")),
         topics=topics,
-        sensitive=item.get("sensitive"),
-        consent=item.get("consent"),
-        origin=item.get("origin"),
+        sensitive=_label(item.get("sensitive")),
+        consent=_label(item.get("consent")),
+        origin=_label(item.get("origin")),
         expires_at=item.get("expires_at"),
         correction=item.get("correction", False),
     )

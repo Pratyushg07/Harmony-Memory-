@@ -201,6 +201,78 @@ class TestMilestone2(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_malformed_candidates_are_dropped_one_at_a_time_not_the_whole_run(self) -> None:
+        good = {
+            "action": "add",
+            "text": "Vegetarian.",
+            "subject": "user",
+            "scope": "topical",
+            "topics": ["food"],
+            "sensitive": "none",
+            "consent": "none",
+            "origin": "learned",
+        }
+        malformed = [
+            "just a string",                      # not an object
+            {"text": "No action given."},         # missing action
+            {**good, "action": ["add"]},          # non-string action
+            {**good, "scope": ["topical"]},       # unhashable label
+            {**good, "sensitive": {"x": 1}},      # unhashable label
+            {**good, "key": ["name"]},            # bad key must not become "no key"
+        ]
+        canned = json.dumps({
+            "speaker_is_other": False,
+            "do_not_save": False,
+            "candidates": malformed + [good],
+        })
+        llm.set_fake_responder(lambda s, u: canned)
+        out = extract_conversation(
+            messages=[{"role": "user", "content": "I'm vegetarian."}],
+            existing_facts=[],
+            started_at="2026-10-02T09:14:00+05:30",
+        )
+        self.assertIsNotNone(out)
+        assert out is not None
+        self.assertEqual(len(out.candidates), 7)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = FactStore(str(Path(tmpdir) / "test.db"))
+            try:
+                report = apply_extraction_run(
+                    store=store,
+                    user_id="u1",
+                    conversation_id="c01",
+                    started_at="2026-10-02T09:14:00+05:30",
+                    extraction=out,
+                )
+                self.assertIsNone(report.aborted_reason)
+                self.assertEqual(len(report.added_ids), 1)
+                self.assertEqual(report.dropped_invalid_count, 6)
+                facts = store.get_all_facts("u1")
+                self.assertEqual([f.text for f in facts], ["Vegetarian."])
+            finally:
+                store.close()
+
+        # A broken top-level shape still fails the run (and is retried once).
+        calls = 0
+
+        def bad_top_level(system: str, user: str) -> str:
+            nonlocal calls
+            calls += 1
+            return json.dumps(
+                {"speaker_is_other": False, "do_not_save": False, "candidates": "nope"}
+            )
+
+        llm.set_fake_responder(bad_top_level)
+        self.assertIsNone(
+            extract_conversation(
+                messages=[{"role": "user", "content": "Hello"}],
+                existing_facts=[],
+                started_at="2026-10-02T09:14:00+05:30",
+            )
+        )
+        self.assertEqual(calls, 2)
+
     def test_bad_json_retries_once_then_returns_invalid_leaving_unprocessed(self) -> None:
         calls = 0
 
