@@ -16,6 +16,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
+from .config import (
+    ABORT_MISSING_KEY,
+    ABORT_PROVIDER_UNAVAILABLE,
+    ABORT_RATE_LIMITED,
+    ABORT_TIMEOUT,
+)
+from .problems import MISSING_KEY_MESSAGE
+
 logger = logging.getLogger("harmony_memory.llm")
 
 PROVIDERS: tuple[str, ...] = ("gemini", "groq", "fake")
@@ -44,7 +52,7 @@ _RETRY_WAIT_SECONDS = 2.0
 # After a 429 (rate limit) wait the delay the provider asked for (Retry-After header, or the
 # "try again in 7.2s" in the error), or 20 s if it gave none. Never less than 2 s, never more
 # than 30 s. If both providers stay rate limited the call fails with TransientLLMError, which
-# the extractor reports as provider_error, so the replay runner can try that conversation again
+# the extractor reports as rate_limited, so the replay runner can try that conversation again
 # in a later pass.
 _DEFAULT_RATE_LIMIT_WAIT_SECONDS = 20.0
 _MAX_RETRY_AFTER_SECONDS = 30.0
@@ -66,8 +74,29 @@ _clock: Callable[[], float] = time.monotonic
 _last_request_at: dict[str, float] = {}
 
 
+class MissingKeyError(RuntimeError):
+    """No API key is set. The message says what to do and never contains a value."""
+
+
 class TransientLLMError(RuntimeError):
-    """Raised when the provider keeps failing with a transient error (timeout/429/500/503/504)."""
+    """Raised when the provider keeps failing with a transient error (timeout/429/500/503/504).
+
+    category is one of rate_limited, timeout, provider_unavailable (config.py); cause is a short,
+    content-free text such as "503 (groq:openai/gpt-oss-120b, 2 tries)". Without an explicit
+    category it is read from the message.
+    """
+
+    def __init__(self, message: str = "", *, category: Optional[str] = None, cause: str = "") -> None:
+        super().__init__(message)
+        if category is None:
+            if re.search(r"\b429\b|RESOURCE_EXHAUSTED", message):
+                category = ABORT_RATE_LIMITED
+            elif "timeout" in message.lower():
+                category = ABORT_TIMEOUT
+            else:
+                category = ABORT_PROVIDER_UNAVAILABLE
+        self.category = category
+        self.cause = cause or message.removeprefix("Provider failed: ")
 
 
 # Alias kept for backwards compatibility
@@ -365,7 +394,7 @@ def _call_gemini(
     _load_dotenv_if_needed()
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
-        raise RuntimeError("Missing required environment variable: GEMINI_API_KEY")
+        raise MissingKeyError(MISSING_KEY_MESSAGE)
 
     model = _model_for("gemini", model_override)
 
@@ -441,7 +470,7 @@ def _call_groq(
     _load_dotenv_if_needed()
     api_key = os.environ.get("GROQ_API_KEY", "").strip()
     if not api_key:
-        raise RuntimeError("Missing required environment variable: GROQ_API_KEY")
+        raise MissingKeyError(MISSING_KEY_MESSAGE)
 
     payload = json.dumps(
         {
@@ -597,6 +626,7 @@ def complete(system: str, user: str) -> str:
     spacing = _request_spacing()
     deadline = _clock() + _TOTAL_BUDGET_SECONDS
     failures: list[str] = []
+    seen_statuses: set[str] = set()
 
     for stage in stages:
         caller = _caller_for(stage.provider)
@@ -624,6 +654,7 @@ def complete(system: str, user: str) -> str:
                 if status is None:
                     raise
                 last_status = status
+                seen_statuses.add(status)
                 wait = _wait_before_retry(exc)
         where = f"{stage.provider}:{stage.model_name}"
         if last_status is not None:
@@ -631,4 +662,27 @@ def complete(system: str, user: str) -> str:
         else:
             failures.append(f"no time left ({where})")
 
-    raise TransientLLMError("Provider failed: " + "; ".join(failures))
+    # One category for the whole call: a 429 anywhere wins (that is the one to wait out), then
+    # all-timeouts, otherwise the provider was unavailable.
+    if "429" in seen_statuses:
+        category = ABORT_RATE_LIMITED
+    elif seen_statuses and seen_statuses == {"timeout"}:
+        category = ABORT_TIMEOUT
+    else:
+        category = ABORT_PROVIDER_UNAVAILABLE
+    cause = "; ".join(failures)
+    raise TransientLLMError("Provider failed: " + cause, category=category, cause=cause)
+
+
+def classify_failure(exc: BaseException) -> tuple[str, str]:
+    """(category, cause) for an exception raised by complete(). The cause never has content."""
+    if isinstance(exc, MissingKeyError):
+        return ABORT_MISSING_KEY, ""
+    if isinstance(exc, TransientLLMError):
+        return exc.category or ABORT_PROVIDER_UNAVAILABLE, exc.cause
+    status = _extract_transient_status(exc) if isinstance(exc, Exception) else None
+    if status == "429" or status == "RESOURCE_EXHAUSTED":
+        return ABORT_RATE_LIMITED, status
+    if status == "timeout":
+        return ABORT_TIMEOUT, "timeout"
+    return ABORT_PROVIDER_UNAVAILABLE, _outcome_label(exc) if isinstance(exc, Exception) else type(exc).__name__

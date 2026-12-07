@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import logging
 import sys
 import tempfile
 import time
@@ -13,16 +14,20 @@ from pathlib import Path
 # Allow running directly as `python scripts/extract_one.py`
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from harmony_memory.extractor import extract_conversation
+from harmony_memory.config import NOT_RUN_REASONS
+from harmony_memory.extractor import extract_with_detail
 from harmony_memory.gate import apply_extraction_run
+from harmony_memory.problems import explain
 from harmony_memory.store import FactStore, parse_iso
 
 
-def _run_one(store: FactStore, conv: dict) -> tuple[object, object]:
+def _run_one(store: FactStore, conv: dict) -> tuple[object, object, str]:
+    """Returns (extraction, gate report, explanation). The explanation is "" unless the
+    conversation could not be processed; then it says why and what to do."""
     user_id = conv["user_id"]
     started_at = conv["started_at"]
     existing = store.get_all_facts(user_id)
-    extraction = extract_conversation(
+    status = extract_with_detail(
         messages=conv["messages"],
         existing_facts=existing,
         started_at=started_at,
@@ -32,12 +37,30 @@ def _run_one(store: FactStore, conv: dict) -> tuple[object, object]:
         user_id=user_id,
         conversation_id=conv["conversation_id"],
         started_at=started_at,
-        extraction=extraction,  # type: ignore[arg-type]
+        extraction=status.output,  # type: ignore[arg-type]
+        failure_reason=status.reason,
     )
-    return extraction, report
+    explanation = ""
+    if report.aborted_reason in NOT_RUN_REASONS:
+        explanation = explain(report.aborted_reason, status.cause)
+    return status.output, report, explanation
+
+
+def _enable_harmony_logging() -> None:
+    """Show harmony_memory log lines (llm_call timings, gate reports) on stderr.
+
+    Only the harmony_memory loggers are enabled, so HTTP libraries stay quiet. Those lines
+    carry ids, counts, model names and timings, never fact text, prompts or keys.
+    """
+    handler = logging.StreamHandler()
+    handler.setFormatter(logging.Formatter("%(asctime)s %(name)s: %(message)s", "%H:%M:%S"))
+    pkg_logger = logging.getLogger("harmony_memory")
+    pkg_logger.setLevel(logging.INFO)
+    pkg_logger.addHandler(handler)
 
 
 def main() -> int:
+    _enable_harmony_logging()
     parser = argparse.ArgumentParser(description="Extract and gate a single conversation.")
     parser.add_argument("conversation_id", help="Conversation ID to process (e.g. c08)")
     parser.add_argument(
@@ -88,10 +111,18 @@ def main() -> int:
                 ]
                 prior.sort(key=lambda c: parse_iso(c["started_at"]))
                 for conv in prior:
-                    _run_one(store, conv)
+                    _, earlier_report, why = _run_one(store, conv)
+                    if why:
+                        # Later conversations depend on this one, so stop here.
+                        print(
+                            f"Earlier conversation {conv['conversation_id']} NOT RUN "
+                            f"({earlier_report.aborted_reason}): {why}",
+                            file=sys.stderr,
+                        )
+                        return 1
                     time.sleep(4.0)
 
-            extraction, report = _run_one(store, target)
+            extraction, report, explanation = _run_one(store, target)
 
             if args.show:
                 print("=== Extractor Output ===")
@@ -121,6 +152,9 @@ def main() -> int:
                     indent=2,
                 )
             )
+            if explanation:
+                print(f"\nNOT RUN ({report.aborted_reason}): {explanation}", file=sys.stderr)
+                return 1
 
             if args.show:
                 facts = store.get_all_facts(target["user_id"])

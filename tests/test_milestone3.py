@@ -286,7 +286,7 @@ class TestOrdering(ReplayTestBase):
         self.assertTrue(all(r.status == rp.NOT_RUN for r in outcome.results))
         a2 = next(r for r in outcome.results if r.conversation_id == "a2")
         self.assertEqual(a2.attempts, 0)
-        self.assertIn("waiting behind", " ".join(a2.notes))
+        self.assertEqual((a2.reason, a2.blocked_by), ("rate_limited", "a1"))
         self.assertEqual(self.store.get_all_facts("A"), [])
         self.assertFalse(self.store.is_conversation_processed("a1"))
 
@@ -306,19 +306,21 @@ class TestOrdering(ReplayTestBase):
                        complete=down, sleep=pauses.append, passes=3, pause_seconds=5)
         self.assertEqual((outcome.passes_used, pauses), (3, [5, 5]))
 
-    def test_invalid_answers_fail_that_conversation_but_do_not_hold_back_the_user(self) -> None:
+    def test_unusable_answers_are_not_run_never_fail_and_hold_back_the_user(self) -> None:
         convs = [_conv("a1", "A", "2026-10-01T00:00:00+00:00", "a1"),
-                 _conv("a2", "A", "2026-10-02T00:00:00+00:00", "a2")]
+                 _conv("a2", "A", "2026-10-02T00:00:00+00:00", "a2"),
+                 _conv("b1", "B", "2026-10-01T12:00:00+00:00", "b1")]
 
         def model(system, user):
             _, transcript = _parse_prompt(user)
             return "not json at all" if transcript[0]["content"] == "a1" else _ok_answer()
 
-        with patch.dict(rp.EXPECTED, {"a1": {"nothing_new": True}, "a2": {}}):
-            outcome = _run(convs, self.store, self.tmp, complete=model)
-        self.assertEqual([r.status for r in outcome.results], [rp.FAIL, rp.PASS])
-        self.assertIn("invalid_extractor_output", outcome.results[0].failures[0])
-        self.assertEqual(outcome.passes_used, 1)
+        outcome = _run(convs, self.store, self.tmp, complete=model, passes=2)
+        by = {r.conversation_id: r for r in outcome.results}
+        self.assertEqual([by[c].status for c in ("a1", "a2", "b1")], [rp.NOT_RUN, rp.NOT_RUN, rp.PASS])
+        self.assertEqual((by["a1"].reason, by["a2"].reason, by["a2"].blocked_by), ("invalid_output",) * 2 + ("a1",))
+        self.assertEqual(by["a1"].failures, [])
+        self.assertEqual(outcome.passes_used, 2)  # asked again in the next pass
         self.assertFalse((Path(self.tmp) / "extractions" / "a1.json").exists())  # not saved
 
 
@@ -802,6 +804,320 @@ class TestCommandLine(unittest.TestCase):
             self.assertIn("passed 0, failed 0, not run 30", out.getvalue())
             self.assertIn("passes used 2 of 2", out.getvalue())
             self.assertIn("**not run 30**", report.read_text())
+
+
+# ---- reasons a conversation is not run ------------------------------------------------------
+
+from harmony_memory import problems  # noqa: E402
+from harmony_memory.extractor import extract_with_detail  # noqa: E402
+
+_QUIET_ENV = {
+    "HARMONY_LLM_PROVIDER": "fake", "HARMONY_FALLBACK_PROVIDER": "", "HARMONY_FALLBACK_MODEL": "",
+    "HARMONY_MAX_RPM": "", "HARMONY_REQUEST_TIMEOUT": "",
+}
+
+BUSY = ("The model provider is rate-limited or busy (free API tiers have strict limits). "
+        "This conversation was left unprocessed. Run again in a few minutes; "
+        "finished conversations are cached.")
+
+
+class TestNotRunReasons(ReplayTestBase):
+    def setUp(self) -> None:
+        super().setUp()
+        patches = [patch.dict(os.environ, _QUIET_ENV), patch.object(llm, "_load_dotenv_if_needed"),
+                   patch.object(llm, "_sleep_fn", lambda s: None)]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(llm.set_fake_responder, None)
+
+    def detail(self, raiser):
+        llm.set_fake_responder(raiser)
+        return extract_with_detail([{"role": "user", "content": "Hi"}], [], "2026-10-02T09:14:00+05:30")
+
+    # --- words ---
+
+    def test_explanations_are_exactly_the_agreed_texts(self) -> None:
+        self.assertEqual(
+            problems.explain("missing_key"),
+            "GROQ_API_KEY (or GEMINI_API_KEY) is not set. Add it to .env or the environment; see the README.",
+        )
+        self.assertEqual(problems.explain("rate_limited"), BUSY)
+        self.assertEqual(problems.explain("timeout", "timeout (groq:m, 2 tries)"),
+                         BUSY + " Cause: timeout (timeout (groq:m, 2 tries)).")
+        self.assertEqual(problems.explain("provider_unavailable", "503"),
+                         BUSY + " Cause: provider_unavailable (503).")
+        self.assertEqual(problems.explain("timeout"), BUSY + " Cause: timeout.")
+        self.assertEqual(problems.explain("invalid_output"),
+                         "The model returned an answer we couldn't use after one retry.")
+        self.assertIn("left unprocessed", problems.explain("something_new"))
+
+    # --- categories from the model layer ---
+
+    def test_each_failure_gets_its_category_and_a_content_free_cause(self) -> None:
+        cases = [
+            ("429 RESOURCE_EXHAUSTED", "rate_limited"),
+            ("503 UNAVAILABLE", "provider_unavailable"),
+            ("500 INTERNAL", "provider_unavailable"),
+            (TimeoutError("read timed out"), "timeout"),
+        ]
+        for failure, category in cases:
+            with self.subTest(failure=str(failure)):
+                def boom(system, user, failure=failure):
+                    raise failure if isinstance(failure, BaseException) else RuntimeError(failure)
+                status = self.detail(boom)
+                self.assertIsNone(status.output)
+                self.assertEqual(status.reason, category)
+                self.assertTrue(status.cause)
+                self.assertNotIn("Hi", status.cause)
+
+    def test_a_429_anywhere_wins_and_all_timeouts_are_timeout(self) -> None:
+        sequence = iter([RuntimeError("503 UNAVAILABLE"), RuntimeError("429 slow down")] * 2)
+
+        def mixed(system, user):
+            raise next(sequence)
+
+        self.assertEqual(self.detail(mixed).reason, "rate_limited")
+
+    def test_unclassified_errors_are_provider_unavailable_with_the_error_type_as_cause(self) -> None:
+        def boom(system, user):
+            raise ValueError("secret prompt text")
+
+        status = self.detail(boom)
+        self.assertEqual((status.reason, status.cause), ("provider_unavailable", "ValueError"))
+
+    def test_missing_key_for_either_provider_says_what_to_do_and_never_shows_a_value(self) -> None:
+        for provider, key_name, other_key in (("groq", "GROQ_API_KEY", "GEMINI_API_KEY"),
+                                              ("gemini", "GEMINI_API_KEY", "GROQ_API_KEY")):
+            with self.subTest(provider=provider):
+                env = {"HARMONY_LLM_PROVIDER": provider, key_name: "", other_key: "sk-not-this-one-999"}
+                with patch.dict(os.environ, env):
+                    status = extract_with_detail([{"role": "user", "content": "Hi"}], [], "2026-10-02T09:14:00+05:30")
+                    with self.assertRaises(llm.MissingKeyError) as ctx:
+                        llm.complete("s", "u")
+                self.assertEqual(status.reason, "missing_key")
+                self.assertEqual(str(ctx.exception), problems.MISSING_KEY_MESSAGE)
+                self.assertNotIn("sk-not-this-one-999", str(ctx.exception))
+
+    def test_gate_stores_the_category_as_aborted_reason_and_leaves_the_conversation_unprocessed(self) -> None:
+        for category in ("missing_key", "rate_limited", "timeout", "provider_unavailable", "invalid_output"):
+            with self.subTest(category=category):
+                report = gate.apply_extraction_run(
+                    store=self.store, user_id="u", conversation_id="c_" + category,
+                    started_at="2026-10-02T09:14:00+05:30", extraction=None, failure_reason=category,
+                )
+                self.assertEqual(report.aborted_reason, category)
+                self.assertFalse(self.store.is_conversation_processed("c_" + category))
+        # an answer that was unusable, with no reason given, is invalid_output too
+        report = gate.apply_extraction_run(
+            store=self.store, user_id="u", conversation_id="c_x",
+            started_at="2026-10-02T09:14:00+05:30", extraction=None,
+        )
+        self.assertEqual(report.aborted_reason, "invalid_output")
+
+    # --- the replay ---
+
+    def test_rate_limited_is_not_run_in_the_report_never_fail(self) -> None:
+        convs = [_conv("a1", "A", "2026-10-01T00:00:00+00:00", "a1"),
+                 _conv("a2", "A", "2026-10-02T00:00:00+00:00", "a2"),
+                 _conv("b1", "B", "2026-10-01T12:00:00+00:00", "b1")]
+
+        def model(system, user):
+            _, transcript = _parse_prompt(user)
+            if transcript[0]["content"] in ("a1", "b1"):
+                raise RuntimeError("429 RESOURCE_EXHAUSTED")
+            return _ok_answer()
+
+        llm.set_fake_responder(model)
+        outcome = _run(convs, self.store, self.tmp, complete=None, passes=2)
+        text = rp.build_report(outcome, self.store)
+        head = text.partition("## Stored facts per user")[0]
+        self.assertIn("**not run 3** (rate_limited 3)", head)
+        self.assertIn("| a1 | A | NOT RUN (rate_limited) |", head)
+        self.assertIn("| a2 | A | NOT RUN (rate_limited) |", head)
+        self.assertIn("waiting behind a1", head)
+        self.assertNotIn("FAIL", head)
+        self.assertIn("## Not run", head)
+        self.assertIn(BUSY, head)
+        self.assertIn(problems.RESUME_ADVICE, head)
+
+    def test_final_summary_counts_not_run_by_reason_and_says_how_to_resume(self) -> None:
+        convs = [_conv("a1", "A", "2026-10-01T00:00:00+00:00", "a1"),
+                 _conv("b1", "B", "2026-10-01T12:00:00+00:00", "b1"),
+                 _conv("c1", "C", "2026-10-01T13:00:00+00:00", "c1"),
+                 _conv("c2", "C", "2026-10-02T13:00:00+00:00", "c2"),
+                 _conv("d1", "D", "2026-10-01T14:00:00+00:00", "d1")]
+        errors = {"a1": RuntimeError("429 RESOURCE_EXHAUSTED"), "b1": TimeoutError("read timed out"),
+                  "c1": RuntimeError("503 UNAVAILABLE")}
+
+        def model(system, user):
+            _, transcript = _parse_prompt(user)
+            name = transcript[0]["content"]
+            if name in errors:
+                raise errors[name]
+            return _ok_answer()
+
+        llm.set_fake_responder(model)
+        outcome = _run(convs, self.store, self.tmp, complete=None, passes=1)
+        lines = rp.final_summary(outcome, Path("report.md"))
+        self.assertEqual(
+            lines[0],
+            "passed 1, failed 0, not run 4 (provider_unavailable 2, rate_limited 1, timeout 1); "
+            "passes used 1 of 1; report: report.md",
+        )
+        text = "\n".join(lines)
+        self.assertIn("NOT RUN rate_limited (1: a1): " + BUSY, text)
+        self.assertIn("NOT RUN provider_unavailable (2: c1, c2): " + BUSY + " Cause: provider_unavailable (", text)
+        self.assertIn("NOT RUN timeout (1: b1): " + BUSY + " Cause: timeout (", text)
+        self.assertEqual(lines[-1], problems.RESUME_ADVICE)
+        self.assertIn("same command again", lines[-1])
+
+    def test_a_clean_run_prints_one_line_and_no_resume_advice(self) -> None:
+        outcome = _run([_conv("a1", "A", "2026-10-01T00:00:00+00:00")], self.store, self.tmp,
+                       complete=lambda s, u: _ok_answer())
+        lines = rp.final_summary(outcome, Path("report.md"))
+        self.assertEqual(lines, ["passed 1, failed 0, not run 0; passes used 1 of 8; report: report.md"])
+
+    def test_missing_key_stops_the_run_at_once(self) -> None:
+        convs = [_conv("a1", "A", "2026-10-01T00:00:00+00:00", "a1"),
+                 _conv("a2", "A", "2026-10-02T00:00:00+00:00", "a2"),
+                 _conv("b1", "B", "2026-10-03T00:00:00+00:00", "b1")]
+        calls: list[str] = []
+
+        def no_key(system, user):
+            calls.append("x")
+            raise llm.MissingKeyError(problems.MISSING_KEY_MESSAGE)
+
+        pauses: list[float] = []
+        outcome = _run(convs, self.store, self.tmp, complete=no_key, sleep=pauses.append)
+        self.assertEqual((len(calls), pauses, outcome.passes_used), (1, [], 1))  # no waiting, no more calls
+        self.assertEqual({(r.status, r.reason) for r in outcome.results}, {(rp.NOT_RUN, "missing_key")})
+        lines = rp.final_summary(outcome, Path("r.md"))
+        self.assertIn("not run 3 (missing_key 3)", lines[0])
+        self.assertIn("NOT RUN missing_key (3: a1, a2, b1): " + problems.MISSING_KEY_MESSAGE, "\n".join(lines))
+
+    def test_running_the_same_command_again_resumes_where_it_stopped(self) -> None:
+        convs = [_conv("a1", "A", "2026-10-01T00:00:00+00:00", "a1"),
+                 _conv("a2", "A", "2026-10-02T00:00:00+00:00", "a2"),
+                 _conv("a3", "A", "2026-10-03T00:00:00+00:00", "a3"),
+                 _conv("b1", "B", "2026-10-01T12:00:00+00:00", "b1")]
+        calls: list[str] = []
+        busy = {"a2": True}
+
+        def model(system, user):
+            _, transcript = _parse_prompt(user)
+            name = transcript[0]["content"]
+            calls.append(name)
+            if busy.get(name):
+                raise llm.TransientLLMError("Provider failed: 429 (g:m, 2 tries)")
+            return _ok_answer(f"Likes {name}.")
+
+        first = _run(convs, self.store, self.tmp, complete=model, passes=1)
+        self.assertEqual(sorted(r.conversation_id for r in first.results if r.status == rp.NOT_RUN), ["a2", "a3"])
+        self.assertEqual(calls, ["a1", "a2", "b1"])  # a3 was never asked
+        calls.clear()
+        busy.clear()
+        store2 = FactStore(str(Path(self.tmp) / "resume.db"))
+        self.addCleanup(store2.close)
+        second = _run(convs, store2, self.tmp, complete=model, passes=1)
+        self.assertEqual(calls, ["a2", "a3"])  # only what had not run
+        self.assertEqual({r.source for r in second.results if r.conversation_id in ("a1", "b1")}, {"cache"})
+        self.assertTrue(all(r.status == rp.PASS for r in second.results))
+        self.assertEqual(len(store2.get_all_facts("A")), 3)
+
+    def test_main_prints_reasons_and_resume_advice_and_exits_1(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            def busy(system, user):
+                raise RuntimeError("429 RESOURCE_EXHAUSTED")
+
+            llm.set_fake_responder(busy)
+            out, err = io.StringIO(), io.StringIO()
+            with patch.object(rp.time, "sleep", lambda s: None), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = rp.main(["--input", str(ROOT / "conversations.jsonl"), "--extractions-dir", str(Path(tmp) / "x"),
+                                "--report", str(Path(tmp) / "r.md"), "--passes", "1"])
+            self.assertEqual(code, 1)
+            text = out.getvalue()
+            self.assertIn("not run 30 (rate_limited 30)", text)
+            self.assertIn(BUSY, text)
+            self.assertIn("Run the same command again to resume", text)
+            report = (Path(tmp) / "r.md").read_text()
+            self.assertIn("NOT RUN (rate_limited)", report)
+            self.assertNotIn("| FAIL |", report)
+
+    def test_main_with_a_missing_key_never_prints_a_key_value(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"HARMONY_LLM_PROVIDER": "groq", "GROQ_API_KEY": "", "GEMINI_API_KEY": ""}
+            out, err = io.StringIO(), io.StringIO()
+            slept: list[float] = []
+            with patch.dict(os.environ, env), patch.object(rp.time, "sleep", slept.append), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = rp.main(["--input", str(ROOT / "conversations.jsonl"), "--extractions-dir", str(Path(tmp) / "x"),
+                                "--report", str(Path(tmp) / "r.md")])
+            self.assertEqual(code, 1)
+            self.assertEqual(slept, [])  # waiting cannot fix a missing key
+            self.assertIn("passes used 1 of 8", out.getvalue())
+            self.assertIn(problems.MISSING_KEY_MESSAGE, out.getvalue())
+            self.assertIn("not run 30 (missing_key 30)", out.getvalue())
+
+
+class TestExtractOneMessages(unittest.TestCase):
+    def setUp(self) -> None:
+        spec = importlib.util.spec_from_file_location("extract_one_script", ROOT / "scripts" / "extract_one.py")
+        self.eo = importlib.util.module_from_spec(spec)
+        sys.modules["extract_one_script"] = self.eo
+        spec.loader.exec_module(self.eo)
+        patches = [patch.dict(os.environ, _QUIET_ENV), patch.object(llm, "_load_dotenv_if_needed"),
+                   patch.object(llm, "_sleep_fn", lambda s: None), patch.object(self.eo.time, "sleep", lambda s: None)]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(llm.set_fake_responder, None)
+
+    def run_main(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(sys, "argv", ["extract_one.py", *argv]), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = self.eo.main()
+        return code, out.getvalue(), err.getvalue()
+
+    def test_a_busy_provider_prints_the_category_and_the_advice(self) -> None:
+        def busy(system, user):
+            raise RuntimeError("429 RESOURCE_EXHAUSTED")
+
+        llm.set_fake_responder(busy)
+        code, out, err = self.run_main(["c01"])
+        self.assertEqual(code, 1)
+        self.assertIn('"aborted_reason": "rate_limited"', out)
+        self.assertIn("NOT RUN (rate_limited): " + BUSY, err)
+
+    def test_unusable_answers_say_so(self) -> None:
+        llm.set_fake_responder(lambda s, u: "not json")
+        code, out, err = self.run_main(["c01"])
+        self.assertEqual(code, 1)
+        self.assertIn('"aborted_reason": "invalid_output"', out)
+        self.assertIn("The model returned an answer we couldn't use after one retry.", err)
+
+    def test_with_history_stops_at_an_earlier_conversation_that_was_not_run(self) -> None:
+        calls: list[int] = []
+
+        def timing_out(system, user):
+            calls.append(1)
+            raise TimeoutError("read timed out")
+
+        llm.set_fake_responder(timing_out)
+        code, out, err = self.run_main(["c07", "--with-history"])  # c01 comes first for u1
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")  # never got to c07
+        self.assertIn("Earlier conversation c01 NOT RUN (timeout)", err)
+        self.assertIn("Cause: timeout", err)
+        self.assertEqual(len(calls), 2)  # two tries on c01, then it stopped
+
+    def test_a_good_run_exits_0_with_no_advice(self) -> None:
+        llm.set_fake_responder(lambda s, u: _answer())
+        code, out, err = self.run_main(["c01"])
+        self.assertEqual(code, 0)
+        self.assertNotIn("NOT RUN", err)
 
 
 if __name__ == "__main__":

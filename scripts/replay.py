@@ -8,9 +8,12 @@ Each conversation makes one model call. The raw answer is saved in extractions/<
 with a key (prompt file text, model, transcript, existing facts, started_at); when the key still
 matches, the saved answer is reused and the model is not called.
 
-Run in passes: a user's conversations go in start-time order, one call at a time. When the model
-could not be reached (a provider error) the rest of that user's conversations wait for the next
-pass, because later ones depend on earlier ones (c25 needs c13). Up to 8 passes, 45 s apart.
+Run in passes: a user's conversations go in start-time order, one call at a time. When a
+conversation cannot be processed (rate limited, timeout, provider unavailable, unusable answer)
+it is NOT RUN, and the rest of that user's conversations wait for the next pass, because later
+ones depend on earlier ones (c25 needs c13). Up to 8 passes, 45 s apart. A missing API key stops
+the run at once (waiting cannot fix it). Run the same command again to resume: finished
+conversations come from the saved answers, so only the NOT RUN ones call the model.
 
 Logs and the console show ids, counts and timings only. Fact text appears in report.md (the
 stored-facts section) and nowhere else.
@@ -36,10 +39,11 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from harmony_memory import extractor, gate, llm  # noqa: E402
-from harmony_memory.config import ABORT_PROVIDER_ERROR  # noqa: E402
-from harmony_memory.extractor import build_extractor_user_prompt, extract_with_status  # noqa: E402
+from harmony_memory.config import ABORT_MISSING_KEY, NOT_RUN_REASONS  # noqa: E402
+from harmony_memory.extractor import extract_with_detail  # noqa: E402
 from harmony_memory.gate import apply_extraction_run  # noqa: E402
 from harmony_memory.models import Fact, GateReport  # noqa: E402
+from harmony_memory.problems import RESUME_ADVICE, explain  # noqa: E402
 from harmony_memory.store import FactStore, parse_iso  # noqa: E402
 from replay.checks import run_checks  # noqa: E402
 from replay.expected import EXPECTED  # noqa: E402
@@ -50,7 +54,7 @@ DEFAULT_PAUSE_SECONDS = 45.0
 PASS = "PASS"
 FAIL = "FAIL"
 SKIPPED = "SKIPPED as expected"
-NOT_RUN = "NOT RUN (provider error)"
+NOT_RUN = "NOT RUN"
 
 
 # --------------------------------------------------------------------------------------------
@@ -160,10 +164,13 @@ class ConvResult:
     conversation_id: str
     user_id: str
     status: str = NOT_RUN
+    reason: str = ""  # for NOT RUN: missing_key, rate_limited, timeout, provider_unavailable, invalid_output
+    cause: str = ""  # short, content-free detail for the reason
+    blocked_by: str = ""  # NOT RUN only because this earlier conversation of the same user was not run
     failures: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     source: str = ""  # "model", "cache" or ""
-    attempts: int = 0  # model calls that ended in a provider error
+    attempts: int = 0  # times the model was asked and the conversation still could not be processed
     done_in_pass: Optional[int] = None
     counts: dict[str, Any] = field(default_factory=dict)  # numbers only
 
@@ -219,11 +226,12 @@ def process_conversation(
     refresh: bool,
     ids: _SequentialUuid,
     complete: Optional[Callable[[str, str], str]] = None,
-) -> tuple[ConvResult, Optional[str]]:
-    """Extract, gate and check one conversation. Returns (result, provider_error_flag).
+) -> ConvResult:
+    """Extract, gate and check one conversation.
 
-    The second value is ABORT_PROVIDER_ERROR when the model could not be reached; then nothing
-    was applied and the conversation stays unprocessed.
+    If the conversation cannot be processed (missing key, rate limited, timeout, provider
+    unavailable, unusable answer) the result is NOT RUN with that reason: nothing was applied
+    and the conversation stays unprocessed. It is never a FAIL.
     """
     cid, uid = conv["conversation_id"], conv["user_id"]
     result = ConvResult(cid, uid)
@@ -231,17 +239,16 @@ def process_conversation(
     key = cache_key(prompt_file_text, model, conv, existing)
     call = complete or llm.complete
 
-    extraction = None
-    reason: Optional[str] = None
+    status = None
     cached_raw = None if refresh else load_cached_answer(extractions_dir, cid, key)
     if cached_raw is not None:
-        extraction, reason = extract_with_status(
+        status = extract_with_detail(
             conv["messages"], existing, conv["started_at"], complete=lambda _s, _u: cached_raw
         )
-        if extraction is not None:
+        if status.output is not None:
             result.source = "cache"
 
-    if extraction is None:  # no usable saved answer: ask the model
+    if status is None or status.output is None:  # no usable saved answer: ask the model
         captured: list[str] = []
 
         def recording_complete(system: str, user: str) -> str:
@@ -249,16 +256,12 @@ def process_conversation(
             captured.append(raw)
             return raw
 
-        extraction, reason = extract_with_status(
+        status = extract_with_detail(
             conv["messages"], existing, conv["started_at"], complete=recording_complete
         )
         result.source = "model"
-        if extraction is not None and captured:
+        if status.output is not None and captured:
             save_answer(extractions_dir, cid, key, model, captured[-1])
-
-    if extraction is None and reason == ABORT_PROVIDER_ERROR:
-        result.source = ""
-        return result, ABORT_PROVIDER_ERROR
 
     ids.start(cid)
     report = apply_extraction_run(
@@ -266,16 +269,24 @@ def process_conversation(
         user_id=uid,
         conversation_id=cid,
         started_at=conv["started_at"],
-        extraction=extraction,  # type: ignore[arg-type]
-        failure_reason=reason,
+        extraction=status.output,  # type: ignore[arg-type]
+        failure_reason=status.reason,
     )
     result.counts = count_summary(report)
+
+    if report.aborted_reason in NOT_RUN_REASONS:
+        result.status = NOT_RUN
+        result.reason = report.aborted_reason
+        result.cause = status.cause
+        result.source = ""
+        result.counts = {}
+        return result
 
     expected = EXPECTED.get(cid)
     if expected is None:
         result.status = PASS
         result.notes.append("no expected entry")
-        return result, None
+        return result
     checked = run_checks(expected, store.get_all_facts(uid), report)
     result.failures = checked.failures
     result.notes = checked.notes
@@ -285,7 +296,7 @@ def process_conversation(
         result.status = SKIPPED
     else:
         result.status = PASS
-    return result, None
+    return result
 
 
 # --------------------------------------------------------------------------------------------
@@ -311,7 +322,7 @@ def replay(
     refresh: bool = False,
     passes: int = DEFAULT_PASSES,
     pause_seconds: float = DEFAULT_PAUSE_SECONDS,
-    sleep: Callable[[float], None] = time.sleep,
+    sleep: Optional[Callable[[float], None]] = None,
     complete: Optional[Callable[[str, str], str]] = None,
     log: Callable[[str], None] = lambda message: None,
 ) -> ReplayOutcome:
@@ -335,6 +346,7 @@ def replay(
     }
     done: set[str] = set()
     last_pass = 0
+    stopped_for: Optional[str] = None  # a reason that makes waiting pointless (missing_key)
 
     with deterministic_fact_ids() as ids:
         for pass_no in range(1, passes + 1):
@@ -347,35 +359,54 @@ def replay(
                         continue
                     if user_id in blocked:
                         continue  # an earlier conversation of this user is still waiting
-                    result, provider_error = process_conversation(
+                    result = process_conversation(
                         conv, store, extractions_dir=extractions_dir, model=model,
                         prompt_file_text=prompt_file_text, refresh=refresh, ids=ids,
                         complete=complete,
                     )
                     previous = results[cid]
-                    if provider_error:
+                    if result.status == NOT_RUN:
                         previous.attempts += 1
+                        previous.status, previous.reason, previous.cause = NOT_RUN, result.reason, result.cause
                         blocked.add(user_id)
-                        log(f"pass {pass_no} {cid} {user_id}: provider error, later {user_id} conversations wait")
+                        log(f"pass {pass_no} {cid} {user_id}: NOT RUN ({result.reason}); "
+                            f"later {user_id} conversations wait")
+                        if result.reason == ABORT_MISSING_KEY:
+                            stopped_for = ABORT_MISSING_KEY
+                            break
                         continue
                     result.attempts = previous.attempts
                     result.done_in_pass = pass_no
                     results[cid] = result
                     done.add(cid)
                     log(f"pass {pass_no} {cid} {user_id}: {result.status} ({result.source})")
+                if stopped_for:
+                    break
             if len(done) == len(results):
+                break
+            if stopped_for:
+                log(f"stopping: {stopped_for} cannot be fixed by waiting")
                 break
             if pass_no < passes:
                 log(f"pass {pass_no} done, {len(results) - len(done)} waiting; pausing {pause_seconds:.0f} s")
-                sleep(pause_seconds)
+                (sleep or time.sleep)(pause_seconds)
 
     ordered = [results[c["conversation_id"]] for c in sorted(
         (c for convs in groups.values() for c in convs),
         key=lambda c: c["conversation_id"],
     )]
-    for r in ordered:
-        if r.status == NOT_RUN and r.attempts == 0:
-            r.notes.append("waiting behind an earlier conversation of the same user")
+    # A conversation that was never asked inherits the reason of the earlier conversation of the
+    # same user that held it back (or the reason the run stopped).
+    for convs in groups.values():
+        blocker = next((results[c["conversation_id"]] for c in convs if c["conversation_id"] not in done), None)
+        for conv in convs:
+            r = results[conv["conversation_id"]]
+            if r.status != NOT_RUN or r.attempts:
+                continue
+            if blocker is not None and blocker is not r and blocker.reason:
+                r.reason, r.cause, r.blocked_by = blocker.reason, blocker.cause, blocker.conversation_id
+            else:
+                r.reason = stopped_for or ""
     return ReplayOutcome(ordered, last_pass, passes, model)
 
 
@@ -387,18 +418,57 @@ def _cell(text: str) -> str:
     return text.replace("|", "\\|").replace("\n", " ")
 
 
+def not_run_by_reason(results: list[ConvResult]) -> dict[str, list[ConvResult]]:
+    """NOT RUN conversations grouped by reason, reasons in alphabetical order."""
+    groups: dict[str, list[ConvResult]] = {}
+    for r in results:
+        if r.status == NOT_RUN:
+            groups.setdefault(r.reason or "unknown", []).append(r)
+    return dict(sorted(groups.items()))
+
+
+def format_reason_counts(groups: dict[str, list[ConvResult]]) -> str:
+    return ", ".join(f"{reason} {len(items)}" for reason, items in groups.items())
+
+
+def _reason_explanation(reason: str, items: list[ConvResult]) -> str:
+    cause = next((r.cause for r in items if r.cause), "")
+    return explain(reason, cause)
+
+
+def final_summary(outcome: ReplayOutcome, report_path: Path) -> list[str]:
+    """The lines printed at the end of a run. Ids, counts and fixed advice only."""
+    results = outcome.results
+    n_pass = sum(r.status in (PASS, SKIPPED) for r in results)
+    n_fail = sum(r.status == FAIL for r in results)
+    groups = not_run_by_reason(results)
+    n_not_run = sum(len(items) for items in groups.values())
+    head = f"passed {n_pass}, failed {n_fail}, not run {n_not_run}"
+    if groups:
+        head += f" ({format_reason_counts(groups)})"
+    lines = [f"{head}; passes used {outcome.passes_used} of {outcome.passes_allowed}; report: {report_path}"]
+    for reason, items in groups.items():
+        ids = ", ".join(r.conversation_id for r in items)
+        lines.append(f"NOT RUN {reason} ({len(items)}: {ids}): {_reason_explanation(reason, items)}")
+    if groups:
+        lines.append(RESUME_ADVICE)
+    return lines
+
+
 def build_report(outcome: ReplayOutcome, store: FactStore) -> str:
     results = outcome.results
     passed = [r for r in results if r.status in (PASS, SKIPPED)]
     skipped = [r for r in results if r.status == SKIPPED]
     failed = [r for r in results if r.status == FAIL]
     not_run = [r for r in results if r.status == NOT_RUN]
+    groups = not_run_by_reason(results)
 
     lines = ["# Replay report", ""]
     lines.append(
         f"**Passed {len(passed)}** (including {len(skipped)} skipped as expected), "
-        f"**failed {len(failed)}**, **not run {len(not_run)}** (provider errors), "
-        f"of {len(results)} conversations."
+        f"**failed {len(failed)}**, **not run {len(not_run)}**"
+        + (f" ({format_reason_counts(groups)})" if groups else "")
+        + f", of {len(results)} conversations."
     )
     lines.append("")
     lines.append(f"Model: `{outcome.model}`. Passes used: {outcome.passes_used} of {outcome.passes_allowed}.")
@@ -416,17 +486,25 @@ def build_report(outcome: ReplayOutcome, store: FactStore) -> str:
     for r in results:
         failed_text = "; ".join(r.failures)
         if r.status == NOT_RUN:
-            failed_text = f"model unreachable after {r.attempts} tries" if r.attempts else "; ".join(r.notes)
+            failed_text = f"waiting behind {r.blocked_by}" if r.blocked_by else "see Not run below"
         elif r.notes:
             failed_text = (failed_text + "; " if failed_text else "") + "; ".join(r.notes)
         lines.append(
             "| " + " | ".join([
-                r.conversation_id, r.user_id, r.status, r.source or "-",
+                r.conversation_id, r.user_id,
+                f"{r.status} ({r.reason or 'unknown'})" if r.status == NOT_RUN else r.status,
+                r.source or "-",
                 str(r.done_in_pass) if r.done_in_pass else "-",
                 format_changes(r.counts) or "-", _cell(failed_text) or "-",
                 format_counts(r.counts) or "-",
             ]) + " |"
         )
+    if groups:
+        lines += ["", "## Not run", ""]
+        for reason, items in groups.items():
+            lines.append(f"- **{reason}** ({len(items)}: {', '.join(r.conversation_id for r in items)}): "
+                         f"{_reason_explanation(reason, items)}")
+        lines += ["", RESUME_ADVICE]
     lines += ["", "## Stored facts per user", "",
               "Made-up sample data. Fact text appears here and nowhere else.", ""]
     for user_id in sorted({r.user_id for r in results}):
@@ -496,13 +574,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         finally:
             store.close()
 
+    for line in final_summary(outcome, report_path):
+        print(line)
     results = outcome.results
-    n_pass = sum(r.status in (PASS, SKIPPED) for r in results)
-    n_fail = sum(r.status == FAIL for r in results)
-    n_not_run = sum(r.status == NOT_RUN for r in results)
-    print(f"passed {n_pass}, failed {n_fail}, not run {n_not_run}; "
-          f"passes used {outcome.passes_used} of {outcome.passes_allowed}; report: {report_path}")
-    return 0 if n_fail == 0 and n_not_run == 0 else 1
+    return 0 if all(r.status in (PASS, SKIPPED) for r in results) else 1
 
 
 if __name__ == "__main__":

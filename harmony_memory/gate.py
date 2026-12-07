@@ -10,6 +10,8 @@ import uuid
 from typing import Optional
 
 from .config import (
+    ABORT_INVALID_OUTPUT,
+    PROVIDER_ABORT_REASONS,
     ALLOWED_ACTIONS,
     ALLOWED_KEYS_SET,
     ALLOWED_ORIGINS,
@@ -119,6 +121,7 @@ def apply_extraction_run(
     started_at: str,
     extraction: ExtractionOutput,
     *,
+    failure_reason: Optional[str] = None,
     max_facts_per_user: int = 50,
     max_deletes_per_run: int = 5,
 ) -> GateReport:
@@ -134,13 +137,19 @@ def apply_extraction_run(
         logger.warning("conv=%s user=%s aborted=%s", conversation_id, user_id, report.aborted_reason)
         return report
 
+    # No extraction because the model never answered: say so, and leave the run unprocessed.
+    if extraction is None and failure_reason in PROVIDER_ABORT_REASONS:
+        report.aborted_reason = failure_reason
+        logger.warning("conv=%s user=%s aborted=%s", conversation_id, user_id, report.aborted_reason)
+        return report
+
     if (
         not isinstance(extraction, ExtractionOutput)
         or not isinstance(extraction.speaker_is_other, bool)
         or not isinstance(extraction.do_not_save, bool)
         or not isinstance(extraction.candidates, (list, tuple))
     ):
-        report.aborted_reason = "invalid_extractor_output"
+        report.aborted_reason = ABORT_INVALID_OUTPUT
         logger.warning("conv=%s user=%s aborted=%s", conversation_id, user_id, report.aborted_reason)
         return report
 

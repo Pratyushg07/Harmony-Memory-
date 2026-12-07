@@ -1,0 +1,50 @@
+"""Why a conversation could not be processed, in words a person can act on.
+
+The category is what the code stores (GateReport.aborted_reason) and what reports group by.
+The text never contains a key, a prompt or fact text: only the category and a short cause
+(a status code, "timeout", a provider:model name).
+"""
+
+from __future__ import annotations
+
+from typing import Optional
+
+from .config import (
+    ABORT_INVALID_OUTPUT,
+    ABORT_MISSING_KEY,
+    ABORT_PROVIDER_UNAVAILABLE,
+    ABORT_RATE_LIMITED,
+    ABORT_TIMEOUT,
+)
+
+_BUSY_ADVICE = (
+    "The model provider is rate-limited or busy (free API tiers have strict limits). "
+    "This conversation was left unprocessed. Run again in a few minutes; "
+    "finished conversations are cached."
+)
+
+MISSING_KEY_MESSAGE = (
+    "GROQ_API_KEY (or GEMINI_API_KEY) is not set. Add it to .env or the environment; see the README."
+)
+RATE_LIMITED_MESSAGE = _BUSY_ADVICE
+INVALID_OUTPUT_MESSAGE = "The model returned an answer we couldn't use after one retry."
+
+# What to do about it, once, whatever the category.
+RESUME_ADVICE = (
+    "Run the same command again to resume: finished conversations are cached, "
+    "so only the ones that were not run are sent to the model."
+)
+
+
+def explain(category: str, cause: Optional[str] = None) -> str:
+    """One sentence (or two) saying why, and what to do. Never includes a value or content."""
+    if category == ABORT_MISSING_KEY:
+        return MISSING_KEY_MESSAGE
+    if category == ABORT_RATE_LIMITED:
+        return RATE_LIMITED_MESSAGE
+    if category in (ABORT_TIMEOUT, ABORT_PROVIDER_UNAVAILABLE):
+        detail = category + (f" ({cause})" if cause else "")
+        return f"{_BUSY_ADVICE} Cause: {detail}."
+    if category == ABORT_INVALID_OUTPUT:
+        return INVALID_OUTPUT_MESSAGE
+    return f"This conversation was left unprocessed ({category})."

@@ -120,7 +120,7 @@ class TestMilestone1(unittest.TestCase):
             started_at="2026-10-02T09:14:00+05:30",
             extraction="not_an_extraction_output",  # type: ignore[arg-type]
         )
-        self.assertEqual(res.aborted_reason, "invalid_extractor_output")
+        self.assertEqual(res.aborted_reason, "invalid_output")
         self.assertFalse(self.store.is_conversation_processed("c_bad"))
 
     def test_other_speaker_and_do_not_save_mark_processed_and_store_nothing(self) -> None:

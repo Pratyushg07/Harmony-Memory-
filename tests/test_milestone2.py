@@ -308,7 +308,7 @@ class TestMilestone2(unittest.TestCase):
                     started_at="2026-10-02T09:14:00+05:30",
                     extraction=out,  # type: ignore[arg-type]
                 )
-                self.assertEqual(report.aborted_reason, "invalid_extractor_output")
+                self.assertEqual(report.aborted_reason, "invalid_output")
                 self.assertFalse(store.is_conversation_processed("c_bad_json"))
             finally:
                 store.close()
@@ -715,7 +715,7 @@ class TestMilestone2(unittest.TestCase):
         result, _, _, sleeps, _ = self._run_complete([self._ApiError(429, "quota"), "ok"])
         self.assertEqual((result, sleeps), ("ok", [20.0]))
 
-    def test_both_providers_rate_limited_gives_up_with_a_provider_error(self) -> None:
+    def test_both_providers_rate_limited_gives_up_as_rate_limited(self) -> None:
         limited = lambda: self._ApiError(429, "slow down; retry in 4s")  # noqa: E731
         _, error, calls, sleeps, elapsed = self._run_complete(
             [limited(), limited(), limited(), limited(), "never"], fallback="fb"
@@ -727,7 +727,7 @@ class TestMilestone2(unittest.TestCase):
 
         from harmony_memory.extractor import extract_with_status
 
-        # the extractor reports it as a provider error (not an invalid answer)
+        # the extractor reports it as rate_limited (not an invalid answer)
         def always_limited(system, user):
             raise llm.TransientLLMError("Provider failed: 429 (a, 2 tries); 429 (b, 2 tries)")
 
@@ -735,7 +735,7 @@ class TestMilestone2(unittest.TestCase):
             [{"role": "user", "content": "Hi"}], [], "2026-10-02T09:14:00+05:30", complete=always_limited
         )
         self.assertIsNone(out)
-        self.assertEqual(reason, "provider_error")
+        self.assertEqual(reason, "rate_limited")
 
     def test_prompt_has_the_milestone_3_rules(self) -> None:
         text = (Path(__file__).resolve().parent.parent / "prompts" / "extractor.md").read_text()
@@ -1420,9 +1420,9 @@ class TestMilestone2(unittest.TestCase):
                 llm._call_gemini("sys", "usr", timeout=8.0)
                 self.assertEqual(recorded["http_options"]["timeout"], 10000)
 
-    # ---- provider_error vs invalid_extractor_output ------------------------------------
+    # ---- provider categories vs invalid_output ------------------------------------
 
-    def test_provider_failure_aborts_with_provider_error_and_stays_unprocessed(self) -> None:
+    def test_provider_failure_aborts_as_provider_unavailable_and_stays_unprocessed(self) -> None:
         def always_503(system: str, user: str) -> str:
             raise RuntimeError("503 UNAVAILABLE")
 
@@ -1435,7 +1435,7 @@ class TestMilestone2(unittest.TestCase):
                     started_at="2026-10-02T09:14:00+05:30",
                 )
         self.assertIsNone(out)
-        self.assertEqual(reason, "provider_error")
+        self.assertEqual(reason, "provider_unavailable")
 
         with tempfile.TemporaryDirectory() as tmpdir:
             store = FactStore(str(Path(tmpdir) / "test.db"))
@@ -1448,7 +1448,7 @@ class TestMilestone2(unittest.TestCase):
                     extraction=out,  # type: ignore[arg-type]
                     failure_reason=reason,
                 )
-                self.assertEqual(report.aborted_reason, "provider_error")
+                self.assertEqual(report.aborted_reason, "provider_unavailable")
                 self.assertFalse(store.is_conversation_processed("c_provider"))
                 self.assertEqual(store.get_all_facts("u1"), [])
             finally:
@@ -1468,13 +1468,13 @@ class TestMilestone2(unittest.TestCase):
                 extract_with_status([{"role": "user", "content": "Hi"}], [], "2026-10-02T09:14:00+05:30")
         self.assertEqual(calls, 2)  # llm.complete's own 2 tries; the extractor adds none
 
-    def test_answered_but_invalid_stays_invalid_extractor_output(self) -> None:
+    def test_answered_but_invalid_stays_invalid_output(self) -> None:
         llm.set_fake_responder(lambda s, u: "not json {")
         out, reason = extract_with_status(
             [{"role": "user", "content": "Hi"}], [], "2026-10-02T09:14:00+05:30"
         )
         self.assertIsNone(out)
-        self.assertEqual(reason, "invalid_extractor_output")
+        self.assertEqual(reason, "invalid_output")
 
         # Answered once with bad JSON, then the provider failed: the model did answer.
         responses = iter(["not json {"])
@@ -1492,9 +1492,9 @@ class TestMilestone2(unittest.TestCase):
                     [{"role": "user", "content": "Hi"}], [], "2026-10-02T09:14:00+05:30"
                 )
         self.assertIsNone(out)
-        self.assertEqual(reason, "invalid_extractor_output")
+        self.assertEqual(reason, "invalid_output")
 
-    def test_missing_api_key_counts_as_provider_error(self) -> None:
+    def test_missing_api_key_is_missing_key(self) -> None:
         os.environ["HARMONY_LLM_PROVIDER"] = "gemini"
         with patch.dict(os.environ, {"GEMINI_API_KEY": ""}, clear=False):
             with patch.object(llm, "_load_dotenv_if_needed", return_value=None):
@@ -1502,7 +1502,7 @@ class TestMilestone2(unittest.TestCase):
                     [{"role": "user", "content": "Hi"}], [], "2026-10-02T09:14:00+05:30"
                 )
         self.assertIsNone(out)
-        self.assertEqual(reason, "provider_error")
+        self.assertEqual(reason, "missing_key")
 
     def test_invalid_output_without_reason_keeps_old_abort_reason(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1515,7 +1515,7 @@ class TestMilestone2(unittest.TestCase):
                     started_at="2026-10-02T09:14:00+05:30",
                     extraction=None,  # type: ignore[arg-type]
                 )
-                self.assertEqual(report.aborted_reason, "invalid_extractor_output")
+                self.assertEqual(report.aborted_reason, "invalid_output")
             finally:
                 store.close()
 

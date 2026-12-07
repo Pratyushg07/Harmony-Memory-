@@ -5,11 +5,12 @@ from __future__ import annotations
 import json
 import logging
 import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 from . import llm
-from .config import ABORT_INVALID_OUTPUT, ABORT_PROVIDER_ERROR, ALLOWED_KEYS
+from .config import ABORT_INVALID_OUTPUT, ALLOWED_KEYS
 from .models import CandidateAction, ExtractionOutput, Fact
 
 logger = logging.getLogger("harmony_memory.extractor")
@@ -146,6 +147,17 @@ def _parse_candidate_shape(item: Any) -> CandidateAction:
     )
 
 
+@dataclass(frozen=True)
+class ExtractionStatus:
+    """Result of one extractor run. On failure: reason is a category from config.py
+    (missing_key, rate_limited, timeout, provider_unavailable, invalid_output) and cause is a
+    short content-free detail ("" when there is none)."""
+
+    output: Optional[ExtractionOutput]
+    reason: Optional[str] = None
+    cause: str = ""
+
+
 def extract_with_status(
     messages: list[dict[str, str]],
     existing_facts: list[Fact],
@@ -153,11 +165,23 @@ def extract_with_status(
     *,
     complete: Optional[Callable[[str, str], str]] = None,
 ) -> tuple[Optional[ExtractionOutput], Optional[str]]:
+    """Same as extract_with_detail, as an (output, reason) pair."""
+    status = extract_with_detail(messages, existing_facts, started_at, complete=complete)
+    return status.output, status.reason
+
+
+def extract_with_detail(
+    messages: list[dict[str, str]],
+    existing_facts: list[Fact],
+    started_at: str,
+    *,
+    complete: Optional[Callable[[str, str], str]] = None,
+) -> ExtractionStatus:
     """Run the extractor once (with 1 retry on invalid JSON/shape) and say why it failed.
 
-    Returns (output, None) on success. On failure returns (None, reason) where reason is
-    ABORT_PROVIDER_ERROR if the model never gave a usable response (every call raised), or
-    ABORT_INVALID_OUTPUT if it answered but the answer was not valid. Logs only the error type.
+    On failure the reason is missing_key, rate_limited, timeout or provider_unavailable if the
+    model never gave a usable response (every call raised), or invalid_output if it answered but
+    the answer was not valid, even after the retry. Logs only the error type.
 
     complete: the function that talks to the model, (system, user) -> raw text. Defaults to
     llm.complete; the replay runner passes a wrapper that keeps the raw answer for its cache.
@@ -180,14 +204,17 @@ def extract_with_status(
         except Exception as exc:
             logger.error("extractor_failed error_type=%s", type(exc).__name__)
             # A provider failure is not worth a second call: llm.complete already retried.
-            return None, (ABORT_INVALID_OUTPUT if answered else ABORT_PROVIDER_ERROR)
+            if answered:
+                return ExtractionStatus(None, ABORT_INVALID_OUTPUT)
+            category, cause = llm.classify_failure(exc)
+            return ExtractionStatus(None, category, cause)
         answered = True
 
         parsed = parse_extraction_json(raw)
         if parsed is not None:
-            return parsed, None
+            return ExtractionStatus(parsed)
 
-    return None, ABORT_INVALID_OUTPUT
+    return ExtractionStatus(None, ABORT_INVALID_OUTPUT)
 
 
 def extract_conversation(
