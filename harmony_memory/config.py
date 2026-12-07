@@ -51,4 +51,3 @@ class Settings:
     db_path: str = os.environ.get("HARMONY_DB_PATH", "harmony_memory.db")
     max_facts_per_user: int = int(os.environ.get("HARMONY_MAX_FACTS", "50"))
     max_deletes_per_run: int = int(os.environ.get("HARMONY_MAX_DELETES_PER_RUN", "5"))
-    llm_model: str = os.environ.get("HARMONY_LLM_MODEL", "claude-3-5-haiku-latest")

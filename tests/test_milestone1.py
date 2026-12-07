@@ -1107,6 +1107,27 @@ class TestMilestone1(unittest.TestCase):
         # Hidden on 2027-01-16
         self.assertEqual(len(self.store.get_active_facts("u4", "2027-01-16T00:00:00Z")), 0)
 
+    def test_same_day_date_only_expires_at_not_dropped(self) -> None:
+        res = apply_extraction_run(
+            self.store,
+            user_id="u1",
+            conversation_id="c01",
+            started_at="2026-10-02T09:14:00+05:30",
+            extraction=ExtractionOutput(
+                speaker_is_other=False,
+                do_not_save=False,
+                candidates=(
+                    CandidateAction(
+                        action="add", text="Same-day event", subject="user",
+                        scope="topical", topics=("event",), origin="learned",
+                        expires_at="2026-10-02",
+                    ),
+                ),
+            ),
+        )
+        self.assertEqual(len(res.added_ids), 1)
+        self.assertEqual(res.dropped_invalid_count, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
