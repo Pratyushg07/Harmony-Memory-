@@ -945,6 +945,168 @@ class TestMilestone1(unittest.TestCase):
         texts = {f.text for f in self.store.get_all_facts("u1")}
         self.assertEqual(texts, {"Live explicit fact", "New fact 1"})
 
+    def test_trailing_punctuation_and_quotes_normalized(self) -> None:
+        res = apply_extraction_run(
+            self.store,
+            user_id="u1",
+            conversation_id="c01",
+            started_at="2026-10-02T09:14:00+05:30",
+            extraction=ExtractionOutput(
+                speaker_is_other=False,
+                do_not_save=False,
+                candidates=(
+                    CandidateAction(
+                        action="add", text="Has a young child.", subject="user",
+                        scope="topical", topics=("family",), origin="learned",
+                    ),
+                    CandidateAction(
+                        action="add", text="Name is Kinzo", subject="user",
+                        scope="topical", topics=("identity",), origin="learned",
+                    ),
+                    CandidateAction(
+                        action="add", text='"Name is Kinzo."', subject="user",
+                        scope="topical", topics=("identity",), origin="learned",
+                    ),
+                ),
+            ),
+        )
+        self.assertEqual(len(res.added_ids), 2)
+        self.assertEqual(res.dropped_duplicate_count, 1)
+
+    def test_delete_always_wins_over_replace_regardless_of_order(self) -> None:
+        r1 = apply_extraction_run(
+            self.store,
+            user_id="u1",
+            conversation_id="c01",
+            started_at="2026-10-02T09:14:00+05:30",
+            extraction=ExtractionOutput(
+                speaker_is_other=False,
+                do_not_save=False,
+                candidates=(
+                    CandidateAction(
+                        action="add", text="Old fact", subject="user",
+                        scope="topical", topics=("work",), origin="learned",
+                    ),
+                ),
+            ),
+        )
+        fact_id = r1.added_ids[0]
+
+        # replace comes BEFORE delete for the same fact_id
+        r2 = apply_extraction_run(
+            self.store,
+            user_id="u1",
+            conversation_id="c02",
+            started_at="2026-10-03T09:14:00+05:30",
+            extraction=ExtractionOutput(
+                speaker_is_other=False,
+                do_not_save=False,
+                candidates=(
+                    CandidateAction(
+                        action="replace", target_id=fact_id, text="Updated fact",
+                        subject="user", scope="topical", topics=("work",), origin="learned",
+                    ),
+                    CandidateAction(action="delete", target_id=fact_id),
+                ),
+            ),
+        )
+        self.assertIsNone(r2.aborted_reason)
+        self.assertEqual(r2.deleted_ids, [fact_id])
+        self.assertEqual(r2.replaced_ids, [])
+        self.assertEqual(r2.dropped_invalid_count, 1)
+        self.assertEqual(self.store.get_all_facts("u1"), [])
+
+    def test_rollback_clears_report_lists(self) -> None:
+        r1 = apply_extraction_run(
+            self.store,
+            user_id="u1",
+            conversation_id="c01",
+            started_at="2026-10-02T09:14:00+05:30",
+            extraction=ExtractionOutput(
+                speaker_is_other=False,
+                do_not_save=False,
+                candidates=(
+                    CandidateAction(
+                        action="add", text="Existing fact", subject="user",
+                        scope="topical", topics=("work",), origin="learned",
+                    ),
+                ),
+            ),
+        )
+        existing_id = r1.added_ids[0]
+
+        # Delete succeeds inside txn, then INSERT hits trigger -> rollback must clear deleted_ids & added_ids
+        self.store.conn.execute(
+            "CREATE TRIGGER fail_insert_rollback BEFORE INSERT ON facts "
+            "BEGIN SELECT RAISE(ABORT, 'SECRET_DB_ERROR'); END;"
+        )
+        with self.assertLogs("harmony_memory.gate", level=logging.ERROR):
+            r2 = apply_extraction_run(
+                self.store,
+                user_id="u1",
+                conversation_id="c02",
+                started_at="2026-10-03T09:14:00+05:30",
+                extraction=ExtractionOutput(
+                    speaker_is_other=False,
+                    do_not_save=False,
+                    candidates=(
+                        CandidateAction(action="delete", target_id=existing_id),
+                        CandidateAction(
+                            action="add", text="New fact", subject="user",
+                            scope="topical", topics=("work",), origin="learned",
+                        ),
+                    ),
+                ),
+            )
+        self.assertEqual(r2.aborted_reason, "db_error:IntegrityError")
+        self.assertEqual(r2.deleted_ids, [])
+        self.assertEqual(r2.replaced_ids, [])
+        self.assertEqual(r2.added_ids, [])
+        self.assertEqual(r2.evicted_ids, [])
+        self.assertEqual(r2.dropped_over_cap_count, 0)
+        self.assertEqual(len(self.store.get_all_facts("u1")), 1)
+        self.assertFalse(self.store.is_conversation_processed("c02"))
+
+    def test_invalid_started_at_aborts_unprocessed(self) -> None:
+        with self.assertLogs("harmony_memory.gate", level=logging.WARNING):
+            res = apply_extraction_run(
+                self.store,
+                user_id="u1",
+                conversation_id="c_bad_date",
+                started_at="not-a-valid-date",
+                extraction=ExtractionOutput(
+                    speaker_is_other=False,
+                    do_not_save=False,
+                    candidates=(),
+                ),
+            )
+        self.assertEqual(res.aborted_reason, "invalid_started_at")
+        self.assertFalse(self.store.is_conversation_processed("c_bad_date"))
+
+    def test_date_only_expires_at_end_of_day(self) -> None:
+        res = apply_extraction_run(
+            self.store,
+            user_id="u4",
+            conversation_id="c30",
+            started_at="2026-11-25T21:00:00-05:00",
+            extraction=ExtractionOutput(
+                speaker_is_other=False,
+                do_not_save=False,
+                candidates=(
+                    CandidateAction(
+                        action="add", text="Editor deadline is Jan 15", subject="user",
+                        scope="topical", topics=("writing",), origin="learned",
+                        expires_at="2027-01-15",
+                    ),
+                ),
+            ),
+        )
+        self.assertEqual(len(res.added_ids), 1)
+        # Still visible at noon on 2027-01-15
+        self.assertEqual(len(self.store.get_active_facts("u4", "2027-01-15T12:00:00Z")), 1)
+        # Hidden on 2027-01-16
+        self.assertEqual(len(self.store.get_active_facts("u4", "2027-01-16T00:00:00Z")), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -26,7 +26,7 @@ from .models import (
     GateReport,
     KeyConflictReport,
 )
-from .store import FactStore, is_expired, parse_iso
+from .store import FactStore, is_expired, parse_expiry_iso, parse_iso
 
 logger = logging.getLogger("harmony_memory.gate")
 
@@ -62,7 +62,11 @@ _SUBJECT_RELATION_RE = re.compile(r"^[a-z][a-z_]*:[^\s:].*$")
 
 
 def _normalize_text(text: str) -> str:
-    return " ".join(text.strip().lower().split())
+    cleaned = " ".join(text.strip().split())
+    cleaned = cleaned.strip("\"'“”‘’")
+    cleaned = cleaned.rstrip(".,!?")
+    cleaned = cleaned.strip("\"'“”‘’")
+    return cleaned.strip().lower()
 
 
 def _is_valid_iso(ts: str) -> bool:
@@ -124,7 +128,12 @@ def apply_extraction_run(
     """
     report = GateReport(conversation_id=conversation_id, user_id=user_id)
 
-    # 1. Top-level schema validity -> drop whole run, leave unprocessed for retry
+    # 1. Top-level schema & started_at validity -> drop whole run, leave unprocessed for retry
+    if not isinstance(started_at, str) or not _is_valid_iso(started_at):
+        report.aborted_reason = "invalid_started_at"
+        logger.warning("conv=%s user=%s aborted=%s", conversation_id, user_id, report.aborted_reason)
+        return report
+
     if (
         not isinstance(extraction, ExtractionOutput)
         or not isinstance(extraction.speaker_is_other, bool)
@@ -231,7 +240,7 @@ def apply_extraction_run(
             if not isinstance(cand.expires_at, str) or not _is_valid_iso(cand.expires_at):
                 report.dropped_invalid_count += 1
                 continue
-            if parse_iso(cand.expires_at) <= parse_iso(started_at):
+            if parse_expiry_iso(cand.expires_at) <= parse_iso(started_at):
                 report.dropped_invalid_count += 1
                 continue
 
@@ -264,6 +273,15 @@ def apply_extraction_run(
             continue
 
         valid_mutations.append((idx, cand))
+
+    # Delete always wins over replace for the same target_id, regardless of order
+    surviving_mutations: list[tuple[int, CandidateAction]] = []
+    for idx, cand in valid_mutations:
+        if cand.action == "replace" and cand.target_id in seen_delete_ids:
+            report.dropped_invalid_count += 1
+            continue
+        surviving_mutations.append((idx, cand))
+    valid_mutations = surviving_mutations
 
     # 12a. Intra-run duplicate text & key clash resolution
     deduped_unkeyed: list[CandidateAction] = []
@@ -515,9 +533,22 @@ def apply_extraction_run(
         conn.commit()
     except sqlite3.Error as exc:
         conn.rollback()
+        report.added_ids.clear()
+        report.replaced_ids.clear()
+        report.deleted_ids.clear()
+        report.evicted_ids.clear()
+        report.dropped_over_cap_count = 0
         report.aborted_reason = f"db_error:{type(exc).__name__}"
         logger.error("conv=%s user=%s aborted=%s", conversation_id, user_id, report.aborted_reason)
         return report
+    except Exception:
+        conn.rollback()
+        report.added_ids.clear()
+        report.replaced_ids.clear()
+        report.deleted_ids.clear()
+        report.evicted_ids.clear()
+        report.dropped_over_cap_count = 0
+        raise
 
     # 15. Log summary (IDs, keys, and category counts only — never fact text)
     logger.info(

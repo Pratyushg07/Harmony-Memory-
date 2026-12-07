@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from datetime import datetime, timezone
 from typing import Optional
 
 from .models import Fact
 from .schema import get_connection, init_db
+
+_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 def parse_iso(ts: str) -> datetime:
@@ -23,11 +26,19 @@ def parse_iso(ts: str) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
+def parse_expiry_iso(ts: str) -> datetime:
+    """Parse an expiry timestamp; date-only values resolve to the end of that UTC day."""
+    dt = parse_iso(ts)
+    if _DATE_ONLY_RE.match(ts.strip()):
+        return dt.replace(hour=23, minute=59, second=59, microsecond=999999)
+    return dt
+
+
 def is_expired(expires_at: Optional[str], now_iso: str) -> bool:
     """Return True if expires_at is set and at or before now_iso."""
     if not expires_at:
         return False
-    return parse_iso(expires_at) <= parse_iso(now_iso)
+    return parse_expiry_iso(expires_at) <= parse_iso(now_iso)
 
 
 def _row_to_fact(row: sqlite3.Row) -> Fact:
