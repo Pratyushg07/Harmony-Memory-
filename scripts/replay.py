@@ -11,8 +11,8 @@ matches, the saved answer is reused and the model is not called.
 Run in passes: a user's conversations go in start-time order, one call at a time. When a
 conversation cannot be processed (rate limited, timeout, provider unavailable, unusable answer)
 it is NOT RUN, and the rest of that user's conversations wait for the next pass, because later
-ones depend on earlier ones (c25 needs c13). Up to 8 passes, 45 s apart. A missing API key stops
-the run at once (waiting cannot fix it). Run the same command again to resume: finished
+ones depend on earlier ones (c25 needs c13). Up to 8 passes, 45 s apart. A missing or rejected
+API key stops the run at once (waiting cannot fix it). Run the same command again to resume: finished
 conversations come from the saved answers, so only the NOT RUN ones call the model.
 
 Logs and the console show ids, counts and timings only. Fact text appears in report.md (the
@@ -39,7 +39,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from harmony_memory import extractor, gate, llm  # noqa: E402
-from harmony_memory.config import ABORT_MISSING_KEY, NOT_RUN_REASONS  # noqa: E402
+from harmony_memory.config import NOT_RUN_REASONS, STOP_RUN_REASONS  # noqa: E402
 from harmony_memory.extractor import extract_with_detail  # noqa: E402
 from harmony_memory.gate import apply_extraction_run  # noqa: E402
 from harmony_memory.models import Fact, GateReport  # noqa: E402
@@ -371,8 +371,8 @@ def replay(
                         blocked.add(user_id)
                         log(f"pass {pass_no} {cid} {user_id}: NOT RUN ({result.reason}); "
                             f"later {user_id} conversations wait")
-                        if result.reason == ABORT_MISSING_KEY:
-                            stopped_for = ABORT_MISSING_KEY
+                        if result.reason in STOP_RUN_REASONS:
+                            stopped_for = result.reason
                             break
                         continue
                     result.attempts = previous.attempts

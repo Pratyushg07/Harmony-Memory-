@@ -11,6 +11,7 @@ from typing import Optional
 
 from .config import (
     ABORT_INVALID_OUTPUT,
+    ABORT_KEY_REJECTED,
     ABORT_MISSING_KEY,
     ABORT_PROVIDER_UNAVAILABLE,
     ABORT_RATE_LIMITED,
@@ -27,6 +28,18 @@ MISSING_KEY_MESSAGE = (
     "GROQ_API_KEY (or GEMINI_API_KEY) is not set. Add it to .env or the environment; see the README."
 )
 RATE_LIMITED_MESSAGE = _BUSY_ADVICE
+def key_rejected_message(cause: Optional[str] = None) -> str:
+    """cause is "provider: HTTP 401" (see llm.KeyRejectedError). It never holds a key."""
+    provider, _, status = (cause or "").partition(": ")
+    who = f"for {provider} " if provider else ""
+    code = f" ({status})" if status else ""
+    return (
+        f"The API key {who}was rejected by the provider{code}. "
+        "Check it in .env or the environment; retrying won't help. "
+        "This conversation was left unprocessed."
+    )
+
+
 INVALID_OUTPUT_MESSAGE = "The model returned an answer we couldn't use after one retry."
 
 # What to do about it, once, whatever the category.
@@ -40,6 +53,8 @@ def explain(category: str, cause: Optional[str] = None) -> str:
     """One sentence (or two) saying why, and what to do. Never includes a value or content."""
     if category == ABORT_MISSING_KEY:
         return MISSING_KEY_MESSAGE
+    if category == ABORT_KEY_REJECTED:
+        return key_rejected_message(cause)
     if category == ABORT_RATE_LIMITED:
         return RATE_LIMITED_MESSAGE
     if category in (ABORT_TIMEOUT, ABORT_PROVIDER_UNAVAILABLE):

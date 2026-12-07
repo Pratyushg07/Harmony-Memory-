@@ -900,7 +900,8 @@ class TestNotRunReasons(ReplayTestBase):
                 self.assertNotIn("sk-not-this-one-999", str(ctx.exception))
 
     def test_gate_stores_the_category_as_aborted_reason_and_leaves_the_conversation_unprocessed(self) -> None:
-        for category in ("missing_key", "rate_limited", "timeout", "provider_unavailable", "invalid_output"):
+        for category in ("missing_key", "key_rejected", "rate_limited", "timeout", "provider_unavailable",
+                         "invalid_output"):
             with self.subTest(category=category):
                 report = gate.apply_extraction_run(
                     store=self.store, user_id="u", conversation_id="c_" + category,
@@ -971,6 +972,105 @@ class TestNotRunReasons(ReplayTestBase):
         self.assertIn("NOT RUN timeout (1: b1): " + BUSY + " Cause: timeout (", text)
         self.assertEqual(lines[-1], problems.RESUME_ADVICE)
         self.assertIn("same command again", lines[-1])
+
+    # --- key_rejected (401 / 403) ---
+
+    SECRET = "sk-secret-key-0123456789"
+
+    def _rejecting(self, code=401):
+        calls: list[int] = []
+
+        def model(system, user):
+            calls.append(code)
+            err = RuntimeError(f"{code} Unauthorized: invalid API key {self.SECRET}")
+            err.code = code  # type: ignore[attr-defined]
+            raise err
+
+        return model, calls
+
+    def test_key_rejected_text_names_the_provider_and_says_retrying_wont_help(self) -> None:
+        self.assertEqual(
+            problems.explain("key_rejected", "groq: HTTP 401"),
+            "The API key for groq was rejected by the provider (HTTP 401). "
+            "Check it in .env or the environment; retrying won't help. "
+            "This conversation was left unprocessed.",
+        )
+        self.assertIn("retrying won't help", problems.explain("key_rejected"))
+        self.assertNotIn("for  ", problems.explain("key_rejected"))
+
+    def test_401_and_403_are_key_rejected_without_a_retry_and_without_the_key(self) -> None:
+        for code in (401, 403):
+            with self.subTest(code=code), patch.dict(os.environ, {"GROQ_API_KEY": self.SECRET}):
+                model, calls = self._rejecting(code)
+                status = self.detail(model)
+                self.assertEqual(status.reason, "key_rejected")
+                self.assertEqual(status.cause, f"fake: HTTP {code}")
+                self.assertEqual(len(calls), 1)  # no second try, no waiting
+                text = problems.explain(status.reason, status.cause)
+                self.assertNotIn(self.SECRET, text + status.cause)
+                self.assertNotIn("sk-", text)
+                with self.assertRaises(llm.KeyRejectedError) as ctx:
+                    llm.complete("s", "u")
+                self.assertNotIn(self.SECRET, str(ctx.exception) + repr(ctx.exception))
+                self.assertIsNone(ctx.exception.__cause__)  # the original error text is not chained in
+
+    def test_other_client_errors_are_still_provider_unavailable(self) -> None:
+        model, calls = self._rejecting(400)
+        self.assertEqual(self.detail(model).reason, "provider_unavailable")
+        self.assertEqual(len(calls), 1)
+
+    def test_a_rejected_fallback_key_is_reported_too(self) -> None:
+        sequence = iter([RuntimeError("429 slow down"), RuntimeError("429 slow down")])
+
+        def model(system, user):
+            try:
+                raise next(sequence)
+            except StopIteration:
+                err = RuntimeError("401 bad key")
+                err.code = 401  # type: ignore[attr-defined]
+                raise err
+
+        with patch.dict(os.environ, {"HARMONY_FALLBACK_PROVIDER": "fake", "HARMONY_FALLBACK_MODEL": "fb"}):
+            status = self.detail(model)
+        self.assertEqual(status.reason, "key_rejected")
+
+    def test_key_rejected_stops_the_whole_replay_at_once(self) -> None:
+        convs = [_conv("a1", "A", "2026-10-01T00:00:00+00:00", "a1"),
+                 _conv("a2", "A", "2026-10-02T00:00:00+00:00", "a2"),
+                 _conv("b1", "B", "2026-10-03T00:00:00+00:00", "b1")]
+        model, calls = self._rejecting(401)
+        llm.set_fake_responder(model)
+        pauses: list[float] = []
+        outcome = _run(convs, self.store, self.tmp, complete=None, sleep=pauses.append)
+        self.assertEqual((len(calls), pauses, outcome.passes_used), (1, [], 1))
+        self.assertEqual({(r.status, r.reason) for r in outcome.results}, {(rp.NOT_RUN, "key_rejected")})
+        lines = rp.final_summary(outcome, Path("r.md"))
+        self.assertIn("not run 3 (key_rejected 3)", lines[0])
+        self.assertIn("NOT RUN key_rejected (3: a1, a2, b1): The API key for fake was rejected", "\n".join(lines))
+        report = rp.build_report(outcome, self.store)
+        self.assertIn("NOT RUN (key_rejected)", report)
+        self.assertNotIn("FAIL", report.partition("## Stored facts per user")[0])
+        self.assertNotIn(self.SECRET, "\n".join(lines) + report)
+
+    def test_main_stops_at_once_and_prints_no_key_value_anywhere(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            model, calls = self._rejecting(403)
+            llm.set_fake_responder(model)
+            out, err = io.StringIO(), io.StringIO()
+            slept: list[float] = []
+            env = {"GROQ_API_KEY": self.SECRET, "GEMINI_API_KEY": self.SECRET}
+            with patch.dict(os.environ, env), patch.object(rp.time, "sleep", slept.append), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = rp.main(["--input", str(ROOT / "conversations.jsonl"), "--extractions-dir", str(Path(tmp) / "x"),
+                                "--report", str(Path(tmp) / "r.md")])
+            self.assertEqual(code, 1)
+            self.assertEqual((len(calls), slept), (1, []))
+            self.assertIn("passes used 1 of 8", out.getvalue())
+            self.assertIn("not run 30 (key_rejected 30)", out.getvalue())
+            self.assertIn("retrying won't help", out.getvalue())
+            everything = out.getvalue() + err.getvalue() + (Path(tmp) / "r.md").read_text()
+            self.assertNotIn(self.SECRET, everything)
+            self.assertNotIn("sk-secret", everything)
 
     def test_a_clean_run_prints_one_line_and_no_resume_advice(self) -> None:
         outcome = _run([_conv("a1", "A", "2026-10-01T00:00:00+00:00")], self.store, self.tmp,
@@ -1112,6 +1212,37 @@ class TestExtractOneMessages(unittest.TestCase):
         self.assertIn("Earlier conversation c01 NOT RUN (timeout)", err)
         self.assertIn("Cause: timeout", err)
         self.assertEqual(len(calls), 2)  # two tries on c01, then it stopped
+
+    def test_a_rejected_key_prints_the_category_and_what_to_do_but_no_key(self) -> None:
+        secret = "sk-secret-key-0123456789"
+
+        def rejected(system, user):
+            err = RuntimeError(f"401 invalid key {secret}")
+            err.code = 401  # type: ignore[attr-defined]
+            raise err
+
+        llm.set_fake_responder(rejected)
+        with patch.dict(os.environ, {"GROQ_API_KEY": secret}):
+            code, out, err = self.run_main(["c01"])
+        self.assertEqual(code, 1)
+        self.assertIn('"aborted_reason": "key_rejected"', out)
+        self.assertIn("NOT RUN (key_rejected): The API key for fake was rejected", err)
+        self.assertIn("retrying won't help", err)
+        self.assertNotIn(secret, out + err)
+
+    def test_with_history_stops_at_an_earlier_rejected_key(self) -> None:
+        calls: list[int] = []
+
+        def rejected(system, user):
+            calls.append(1)
+            err = RuntimeError("403 forbidden")
+            err.code = 403  # type: ignore[attr-defined]
+            raise err
+
+        llm.set_fake_responder(rejected)
+        code, out, err = self.run_main(["c07", "--with-history"])
+        self.assertEqual((code, out, len(calls)), (1, "", 1))
+        self.assertIn("Earlier conversation c01 NOT RUN (key_rejected)", err)
 
     def test_a_good_run_exits_0_with_no_advice(self) -> None:
         llm.set_fake_responder(lambda s, u: _answer())

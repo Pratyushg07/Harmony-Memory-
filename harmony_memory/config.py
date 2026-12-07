@@ -42,13 +42,16 @@ ALLOWED_ACTIONS: frozenset[str] = frozenset({"add", "replace", "delete"})
 # Why an extraction run was abandoned before any fact was written (GateReport.aborted_reason).
 # The conversation stays unprocessed and can be run again. Words for each: harmony_memory/problems.py
 ABORT_MISSING_KEY = "missing_key"  # no API key is set
+ABORT_KEY_REJECTED = "key_rejected"  # the provider answered 401/403: the key is wrong or revoked
 ABORT_RATE_LIMITED = "rate_limited"  # 429: the provider says slow down
 ABORT_TIMEOUT = "timeout"  # the request ran out of time on every try
 ABORT_PROVIDER_UNAVAILABLE = "provider_unavailable"  # 5xx, UNAVAILABLE, or any other provider failure
 ABORT_INVALID_OUTPUT = "invalid_output"  # the model answered, but not usable JSON, even after a retry
 PROVIDER_ABORT_REASONS: frozenset[str] = frozenset({
-    ABORT_MISSING_KEY, ABORT_RATE_LIMITED, ABORT_TIMEOUT, ABORT_PROVIDER_UNAVAILABLE,
+    ABORT_MISSING_KEY, ABORT_KEY_REJECTED, ABORT_RATE_LIMITED, ABORT_TIMEOUT, ABORT_PROVIDER_UNAVAILABLE,
 })
+# Reasons that waiting cannot fix: a replay stops at once instead of running more passes
+STOP_RUN_REASONS: frozenset[str] = frozenset({ABORT_MISSING_KEY, ABORT_KEY_REJECTED})
 # Every reason that means "not run, try again later" (never a failed check)
 NOT_RUN_REASONS: frozenset[str] = PROVIDER_ABORT_REASONS | {ABORT_INVALID_OUTPUT}
 

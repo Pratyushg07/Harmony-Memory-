@@ -922,7 +922,7 @@ class TestMilestone2(unittest.TestCase):
         _, _, _, sleeps = self._run_groq([self._http_error(429, {"Retry-After": "5"}, body), self._groq_ok()])
         self.assertEqual(sleeps, [5.0])
 
-    def test_groq_5xx_and_timeouts_are_retried_but_400_and_401_are_not(self) -> None:
+    def test_groq_5xx_and_timeouts_are_retried_but_400_is_not(self) -> None:
         import urllib.error
 
         for transient in (
@@ -937,10 +937,21 @@ class TestMilestone2(unittest.TestCase):
                 self.assertIsNone(error)
                 self.assertEqual(len(requests), 2)
                 self.assertEqual(sleeps, [2.0])
-        for fatal in (self._http_error(400), self._http_error(401)):
+        for fatal in (self._http_error(400),):
             with self.subTest(fatal=fatal.code):
                 _, error, requests, sleeps = self._run_groq([fatal, self._groq_ok()])
                 self.assertEqual(error.code, fatal.code)
+                self.assertEqual(len(requests), 1)
+                self.assertEqual(sleeps, [])
+
+    def test_groq_401_and_403_mean_the_key_was_rejected_and_are_not_retried(self) -> None:
+        for code in (401, 403):
+            with self.subTest(code=code):
+                body = b'{"error": {"message": "Invalid API Key gsk_realkey123456", "type": "invalid_request_error"}}'
+                _, error, requests, sleeps = self._run_groq([self._http_error(code, {}, body), self._groq_ok()])
+                self.assertIsInstance(error, llm.KeyRejectedError)
+                self.assertEqual((error.provider, error.status), ("groq", code))
+                self.assertNotIn("gsk_", str(error))
                 self.assertEqual(len(requests), 1)
                 self.assertEqual(sleeps, [])
 

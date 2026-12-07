@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from .config import (
+    ABORT_KEY_REJECTED,
     ABORT_MISSING_KEY,
     ABORT_PROVIDER_UNAVAILABLE,
     ABORT_RATE_LIMITED,
@@ -65,6 +66,7 @@ _TOTAL_BUDGET_SECONDS = 90.0
 _MIN_MAX_RPM = 1.0
 
 _TRANSIENT_STATUS_CODES = frozenset({429, 500, 503, 504})
+_KEY_REJECTED_STATUS_CODES = frozenset({401, 403})
 _STATUS_CODE_RE = re.compile(r"\b(429|500|503|504)\b")
 
 _fake_responder: Optional[Callable[[str, str], str]] = None
@@ -76,6 +78,17 @@ _last_request_at: dict[str, float] = {}
 
 class MissingKeyError(RuntimeError):
     """No API key is set. The message says what to do and never contains a value."""
+
+
+class KeyRejectedError(RuntimeError):
+    """The provider answered 401 or 403. The message holds the provider name and status only:
+    never the key, any part of it, or the provider's own error text."""
+
+    def __init__(self, provider: str, status: int) -> None:
+        self.provider = provider
+        self.status = status
+        self.cause = f"{provider}: HTTP {status}"
+        super().__init__(f"API key rejected by {provider} (HTTP {status})")
 
 
 class TransientLLMError(RuntimeError):
@@ -652,6 +665,10 @@ def complete(system: str, user: str) -> str:
             except Exception as exc:
                 status = _extract_transient_status(exc)
                 if status is None:
+                    http_status = _http_status(exc)
+                    if http_status in _KEY_REJECTED_STATUS_CODES:
+                        _log_rejected_key(stage, http_status)
+                        raise KeyRejectedError(stage.provider, http_status) from None
                     raise
                 last_status = status
                 seen_statuses.add(status)
@@ -674,10 +691,16 @@ def complete(system: str, user: str) -> str:
     raise TransientLLMError("Provider failed: " + cause, category=category, cause=cause)
 
 
+def _log_rejected_key(stage: "_Stage", status: int) -> None:
+    logger.error("llm_key_rejected provider=%s status=%s", stage.provider, status)
+
+
 def classify_failure(exc: BaseException) -> tuple[str, str]:
     """(category, cause) for an exception raised by complete(). The cause never has content."""
     if isinstance(exc, MissingKeyError):
         return ABORT_MISSING_KEY, ""
+    if isinstance(exc, KeyRejectedError):
+        return ABORT_KEY_REJECTED, exc.cause
     if isinstance(exc, TransientLLMError):
         return exc.category or ABORT_PROVIDER_UNAVAILABLE, exc.cause
     status = _extract_transient_status(exc) if isinstance(exc, Exception) else None
