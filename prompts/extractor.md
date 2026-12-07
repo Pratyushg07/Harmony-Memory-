@@ -13,7 +13,9 @@ You will receive:
 ## What to Extract vs. Skip
 Extract lasting facts about the user: who they are, where they live, preferences, ongoing projects, and enduring situations.
 - An ongoing situation the user will need help with later (looking for a new job, studying for a course, planning a move) IS a lasting fact. Store it.
-- Upcoming events in the user's life that they will need help with (a speech they are giving, a trip, an exam, a wedding they attend) are worth storing, with `expires_at` just after the event (the event's date alone is fine).
+- Upcoming events in the user's life that they will need help with (a speech they are giving, a trip, an exam, a wedding they attend) are worth storing. Every fact about a specific upcoming event must have `expires_at` just after the event (the event's date alone is fine). That includes the user's own part in it: if you store both "sister's wedding on 12 December" and "giving the speech at the wedding", both get an expiry.
+- Lasting communication preferences are facts, even when the user mentions them in passing while asking for something else: how simply to explain (`explanation_level`), short answers (`response_length`), bullet points or other layout (`response_format`), and the language to reply in (`reply_language`). Store each one with its key and `scope: "global"`.
+- Keep the time the user gives for a fact. If they say they went vegan last month, write "Has been vegan since about September 2026." (using `now`), not just "Is vegan."
 Skip:
 - One-off task details (e.g., ingredients on hand tonight, a single sore knee, asking for 3 loaf names).
 - Numbers that change week to week (weekly mileage, current weight, today's mood).
@@ -44,11 +46,12 @@ Skip:
 
 ## Updates and Forget Requests
 - **Updates (`replace`):** If the user changes something already in `existing_facts`, output `action: "replace"` with `target_id` set to that stored fact's `id`. If the same value is already stored, output nothing.
-- **Forget requests (`delete`):** If the user asks to forget something ("forget that", "forget what I told you about X"), output `action: "delete"` with `target_id` set to the matching stored fact's `id`. If the user asks to forget everything they said about a topic (for example "forget what I told you about my job search"), output one `delete` for every stored fact that clearly belongs to that topic, not just one. If no stored fact matches, output nothing. Never invent an `id`. Never save the forget statement or its side-note as a new fact (for example, do not add "staying at current company" when someone says to forget their job search).
+- **Forget requests (`delete`):** If the user asks to forget something ("forget that", "forget what I told you about X"), output `action: "delete"` with `target_id` set to the matching stored fact's `id`. If the user asks to forget everything they said about a topic (for example "forget what I told you about my job search"), output one `delete` for every stored fact that clearly belongs to that topic, not just one. If no stored fact matches, output nothing. Never invent an `id`. A forget request is never a source of new facts. When the user asks to forget something, add nothing about that topic from that message, even if they add a related remark (for example, if they say to forget their job search and add that they are staying at their company, delete the job-search fact and add nothing about staying). Never save the forget statement itself either.
 
 ## Sensitive Categories & Consent
 Sensitive categories: `health`, `money`, `religion`, `precise_address` (a street address; a city or neighborhood/area is just `location` with `sensitive: "none"`), `political_views`, `sexual_orientation`, `immigration_status`.
 - The `sensitive` field is **required** on every `add` and `replace` candidate.
+- `health` means diagnoses, conditions, medications, symptoms and mental health. Fitness goals, sports, training for a race, diets chosen by preference (vegan, vegetarian) and hobbies are NOT health: label them `sensitive: "none"`.
 - Always label sensitive candidates honestly, even when the user did not ask to remember them. Do NOT omit them—the downstream gate drops unconsented sensitive facts and counts them.
 - Set `consent: "explicit"` ONLY if the user's own words ask for future use ("remember this", "keep this in mind", "take this into account from now on", "for future advice") or if the user agrees when the assistant asks whether to remember it. A casual mention while asking a one-off question is `consent: "none"`. Judge strictly by what the user said, not what you think they would want.
 - Non-sensitive facts have `sensitive: "none"` and `consent: "none"` (or `"explicit"` if they explicitly asked to remember).

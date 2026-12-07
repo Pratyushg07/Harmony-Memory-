@@ -752,6 +752,23 @@ class TestMilestone2(unittest.TestCase):
                 self.assertIn(needle, text)
         self.assertIn("{{ALLOWED_KEYS}}", text)
 
+    def test_prompt_has_the_milestone_4_rules(self) -> None:
+        text = (Path(__file__).resolve().parent.parent / "prompts" / "extractor.md").read_text()
+        for needle in (
+            "A forget request is never a source of new facts",
+            "add nothing about that topic from that message",
+            "diagnoses, conditions, medications, symptoms and mental health",
+            "Fitness goals, sports, training for a race",
+            "Every fact about a specific upcoming event must have `expires_at` just after the event",
+            "Lasting communication preferences are facts",
+            "`scope: \"global\"`",
+            "Keep the time the user gives for a fact",
+            "Has been vegan since about September 2026",
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, text)
+        self.assertIn("{{ALLOWED_KEYS}}", text)
+
     def test_retry_after_wait_counts_against_the_time_budget(self) -> None:
         def rate_limited():
             err = self._ApiError(429, "rate limited")

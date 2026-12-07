@@ -1061,7 +1061,7 @@ class TestMilestone1(unittest.TestCase):
                         CandidateAction(action="delete", target_id=existing_id),
                         CandidateAction(
                             action="add", text="New fact", subject="user",
-                            scope="topical", topics=("work",), origin="learned",
+                            scope="topical", topics=("home",), origin="learned",
                         ),
                     ),
                 ),

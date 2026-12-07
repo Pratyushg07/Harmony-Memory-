@@ -107,8 +107,17 @@ def run_checks(expected: dict[str, Any], facts: list[Fact], report: GateReport) 
         fail(f"unexpected skip {report.skipped_reason}")
 
     # --- counts of what this conversation changed ---
-    if expected.get("nothing_new") and (report.added_ids or report.replaced_ids):
-        fail(f"expected nothing new, added {len(report.added_ids)} replaced {len(report.replaced_ids)}")
+    if expected.get("nothing_new"):
+        # new_allowed: patterns for the few new facts that are still fine (e.g. the child fact)
+        allowed = expected.get("new_allowed", [])
+        by_id = {f.id: f for f in facts}
+        unexpected = [
+            fid for fid in [*report.added_ids, *report.replaced_ids]
+            if fid not in by_id or not any(_search(p, by_id[fid].text) for p in allowed)
+        ]
+        if unexpected:
+            fail(f"expected nothing new, added {len(report.added_ids)} replaced {len(report.replaced_ids)}"
+                 f" (not allowed: {', '.join(unexpected)})")
     if expected.get("nothing_deleted") and report.deleted_ids:
         fail(f"expected nothing deleted, deleted {len(report.deleted_ids)}")
     min_deleted = expected.get("min_deleted")

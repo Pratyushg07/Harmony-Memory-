@@ -64,6 +64,8 @@ class GateReport:
     dropped_invalid_count: int = 0
     dropped_duplicate_count: int = 0
     dropped_over_cap_count: int = 0
+    # add/replace candidates dropped because their topics overlap a fact deleted in the same run
+    dropped_forget_overlap: int = 0
     intra_run_key_clashes: dict[str, int] = field(default_factory=dict)
     key_conflicts: list[KeyConflictReport] = field(default_factory=list)
     dropped_sensitive: dict[str, int] = field(default_factory=dict)

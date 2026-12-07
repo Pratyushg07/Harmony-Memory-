@@ -184,6 +184,7 @@ def count_summary(report: GateReport) -> dict[str, Any]:
         "invalid": report.dropped_invalid_count,
         "duplicate": report.dropped_duplicate_count,
         "over_cap": report.dropped_over_cap_count,
+        "forget_overlap": report.dropped_forget_overlap,
         "key_conflicts": len(report.key_conflicts),
         "key_clashes": sum(report.intra_run_key_clashes.values()),
         "sensitive": dict(report.dropped_sensitive),
@@ -195,7 +196,7 @@ def format_counts(counts: dict[str, Any]) -> str:
     if not counts:
         return ""
     parts = []
-    for name, label in (("invalid", "invalid"), ("duplicate", "duplicate"), ("over_cap", "over cap"),
+    for name, label in (("invalid", "invalid"), ("duplicate", "duplicate"), ("over_cap", "over cap"), ("forget_overlap", "forget overlap"),
                         ("key_conflicts", "key conflicts"), ("key_clashes", "key clashes")):
         if counts.get(name):
             parts.append(f"{label} {counts[name]}")

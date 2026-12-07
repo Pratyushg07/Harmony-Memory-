@@ -292,6 +292,21 @@ def apply_extraction_run(
         surviving_mutations.append((idx, cand))
     valid_mutations = surviving_mutations
 
+    # Forget backstop: a delete in this run must never be followed by a new fact on the same
+    # topic. Drop any add/replace whose topics overlap (case-insensitively) the topics of a fact
+    # being deleted in this same run.
+    forgotten_topics = {
+        t.strip().lower() for del_id in seen_delete_ids for t in existing_by_id[del_id].topics
+    }
+    if forgotten_topics:
+        kept_mutations: list[tuple[int, CandidateAction]] = []
+        for idx, cand in valid_mutations:
+            if forgotten_topics & {t.strip().lower() for t in cand.topics}:
+                report.dropped_forget_overlap += 1
+                continue
+            kept_mutations.append((idx, cand))
+        valid_mutations = kept_mutations
+
     # 12a. Intra-run duplicate text & key clash resolution
     deduped_unkeyed: list[CandidateAction] = []
     seen_run_norms: set[str] = set()
@@ -561,7 +576,8 @@ def apply_extraction_run(
 
     # 15. Log summary (IDs, keys, and category counts only — never fact text)
     logger.info(
-        "conv=%s user=%s added=%d replaced=%d deleted=%d evicted=%d over_cap_dropped=%d %s",
+        "conv=%s user=%s added=%d replaced=%d deleted=%d evicted=%d over_cap_dropped=%d "
+        "forget_overlap_dropped=%d %s",
         conversation_id,
         user_id,
         len(report.added_ids),
@@ -569,6 +585,7 @@ def apply_extraction_run(
         len(report.deleted_ids),
         len(report.evicted_ids),
         report.dropped_over_cap_count,
+        report.dropped_forget_overlap,
         report.format_dropped_sensitive(),
     )
     return report

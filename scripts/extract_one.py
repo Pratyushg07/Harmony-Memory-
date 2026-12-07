@@ -145,6 +145,7 @@ def main() -> int:
                         "dropped_invalid_count": report.dropped_invalid_count,
                         "dropped_duplicate_count": report.dropped_duplicate_count,
                         "dropped_over_cap_count": report.dropped_over_cap_count,
+                        "dropped_forget_overlap": report.dropped_forget_overlap,
                         "dropped_sensitive": report.format_dropped_sensitive(),
                         "skipped_reason": report.skipped_reason,
                         "aborted_reason": report.aborted_reason,

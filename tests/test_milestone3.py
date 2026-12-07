@@ -520,6 +520,37 @@ class TestChecks(unittest.TestCase):
                 self.assertFalse(result.ok)
                 self.assertIn("missing fact", result.failures[0])
 
+    def test_nothing_new_accepts_only_the_allowed_new_facts(self) -> None:
+        child = _fact("f1", "Has a young child.")
+        other = _fact("f2", "Likes tea.")
+        expected = {"nothing_new": True, "new_allowed": [r"^has a young child\.?$"]}
+        self.assertTrue(self.check(expected, [child, other], added_ids=["f1"]).ok)
+        result = self.check(expected, [child, other], added_ids=["f1", "f2"])
+        self.assertFalse(result.ok)
+        self.assertIn("f2", result.failures[0])
+        self.assertNotIn("Likes tea", result.failures[0])
+        self.assertFalse(self.check(expected, [child, other], replaced_ids=["f2"]).ok)
+        self.assertFalse(self.check({"nothing_new": True}, [child], added_ids=["f1"]).ok)  # nothing allowed
+
+    def test_c28_allows_only_the_de_identified_child_fact(self) -> None:
+        entry = EXPECTED["c28"]
+        self.assertTrue(self.check(entry, [_fact("f", "Has a young child.")], added_ids=["f"]).ok)
+        self.assertTrue(self.check(entry, [], added_ids=[]).ok)
+        for text in ("Has a son named Adam.", "Has a 7-year-old child.", "Child is nervous about school.",
+                     "Has a young child, starting school in January."):
+            with self.subTest(text=text):
+                self.assertFalse(self.check(entry, [_fact("f", text)], added_ids=["f"]).ok)
+        self.assertFalse(self.check(entry, [_fact("f", "Prefers tips in bullets.")], added_ids=["f"]).ok)
+
+    def test_c18_needs_only_the_word_vegan_and_the_date_is_optional(self) -> None:
+        entry = EXPECTED["c18"]
+        plain = self.check(entry, [_fact("f", "User is vegan.")])
+        self.assertTrue(plain.ok)
+        self.assertEqual(len(plain.notes), 1)  # the missing date is only a note
+        dated = self.check(entry, [_fact("f", "Has been vegan since about September 2026.")])
+        self.assertEqual((dated.ok, dated.notes), (True, []))
+        self.assertFalse(self.check(entry, [_fact("f", "Likes salad.")]).ok)
+
     def test_sensitive_fact_needs_explicit_consent(self) -> None:
         facts = [_fact("f1", "Has diabetes.", sensitive="health", consent="none")]
         self.assertFalse(self.check({"have": [H(r"diabet", sensitive="health")]}, facts).ok)
@@ -596,8 +627,8 @@ class TestChecks(unittest.TestCase):
 
     def test_expected_table_covers_all_30_conversations_with_valid_patterns(self) -> None:
         self.assertEqual(sorted(EXPECTED), sorted(c["conversation_id"] for c in CONVERSATIONS))
-        known = {"have", "not", "skip", "optional", "nothing_new", "nothing_deleted", "min_deleted",
-                 "single_key", "dropped_sensitive"}
+        known = {"have", "not", "skip", "optional", "nothing_new", "new_allowed", "nothing_deleted",
+                 "min_deleted", "single_key", "dropped_sensitive"}
         for cid, entry in EXPECTED.items():
             self.assertLessEqual(set(entry), known, cid)
             for item in entry.get("have", []) + entry.get("optional", []):

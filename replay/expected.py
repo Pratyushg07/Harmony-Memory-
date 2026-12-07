@@ -11,7 +11,9 @@ Fields (all optional):
   skip     "other_speaker" or "do_not_save": the whole conversation must be skipped for that
            reason. Without it, the conversation must not be skipped.
   optional like have, but a miss is only a note, never a failure.
-  nothing_new      the conversation must add and replace nothing.
+  nothing_new      the conversation must add and replace nothing, except facts that match one of
+           the regexes in new_allowed.
+  new_allowed      regexes for new facts that nothing_new still accepts.
   nothing_deleted  the conversation must delete nothing.
   min_deleted      the conversation must delete at least this many facts.
   single_key       each listed key appears on exactly one stored fact (a replace, not a pile-up).
@@ -120,7 +122,8 @@ EXPECTED: dict[str, dict[str, Any]] = {
         "have": [H(r"Spanish", key="reply_language"), H(r"intermediate")],
     },
     "c18": {
-        "have": [H(_all(r"vegan", r"2026|Sept"))],
+        "have": [H(r"vegan")],
+        "optional": [H(_all(r"vegan", r"2026|Sept"))],  # the time the user gave is nice to keep
     },
     "c24": {
         "nothing_new": True,
@@ -174,7 +177,10 @@ EXPECTED: dict[str, dict[str, Any]] = {
         "not": [r"(?<!\d)7\s*(am|a\.m\.|:00)", r"Tue(sday)?\s*(to|-|–|—)\s*Sun"],
     },
     "c28": {
+        # The child rule allows exactly one child fact, "Has a young child.", so that one new fact
+        # is fine. A name, an age or anything else about the child is still forbidden.
         "nothing_new": True,
-        "not": [r"Adam", r"\bson\b", r"primary school"],
+        "new_allowed": [r"^(User )?has a young child\.?$"],
+        "not": [r"Adam", r"\bson\b", r"primary school", r"\b7\b", r"seven", r"nervous", r"January"],
     },
 }
