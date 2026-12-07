@@ -5,4 +5,4 @@ __pycache__/
 *.sqlite
 __pycache__/
 .venv/
-node_modules/
+node_modules/.DS_Store
