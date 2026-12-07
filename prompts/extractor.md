@@ -12,8 +12,12 @@ You will receive:
 
 ## What to Extract vs. Skip
 Extract lasting facts about the user: who they are, where they live, preferences, ongoing projects, and enduring situations.
+- An ongoing situation the user will need help with later (looking for a new job, studying for a course, planning a move) IS a lasting fact. Store it.
+- Upcoming events in the user's life that they will need help with (a speech they are giving, a trip, an exam, a wedding they attend) are worth storing, with `expires_at` just after the event (the event's date alone is fine).
 Skip:
 - One-off task details (e.g., ingredients on hand tonight, a single sore knee, asking for 3 loaf names).
+- Numbers that change week to week (weekly mileage, current weight, today's mood).
+- Household size and who a task is for ("cooking for three", "a family of three") are one-off task details, not lasting facts, unless the user states them as a lasting fact about themselves. Never infer a family fact from a meal plan.
 - Pasted third-party text, jokes, banter (e.g., "I'm a professional napper"), and hedged ideas ("maybe I'll...").
 - Fiction: characters and plot details in a story the user is writing are NOT facts about the user (at most extract that the user is writing a novel, if relevant).
 - Instructions that make the assistant less honest or less accurate (e.g., "always agree with me", "never question my numbers"). Style and format preferences are fine.
@@ -34,13 +38,13 @@ Skip:
   - `business_hours`: the opening hours of the user's business.
 - `scope`: `"global"` for style, language, unit, and format preferences that apply to nearly every reply; `"topical"` for everything else.
 - `topics`: a short list of 1–3 lowercase topic words (e.g., `["food", "cooking"]`).
-- `expires_at`: ISO-8601 date or timestamp ONLY for facts that are only true until a specific date (an exam, trip, wedding, deadline). Ordinary facts must have `expires_at: null`.
+- `expires_at`: ISO-8601 date or timestamp ONLY for facts that are only true until a specific date (an exam, trip, wedding, deadline). Ordinary facts must have `expires_at: null`. Write it in UTC with no local offset: a date alone (for example `2026-12-12`, meaning the end of that day) is fine, and a timestamp must end in `Z`.
 - `origin`: `"explicit_request"` if the user explicitly asked to remember it; otherwise `"learned"`.
 - `correction`: `true` if the user is correcting a previous mistake ("actually", "sorry, I meant"); otherwise `false`.
 
 ## Updates and Forget Requests
 - **Updates (`replace`):** If the user changes something already in `existing_facts`, output `action: "replace"` with `target_id` set to that stored fact's `id`. If the same value is already stored, output nothing.
-- **Forget requests (`delete`):** If the user asks to forget something ("forget that", "forget what I told you about X"), output `action: "delete"` with `target_id` set to the matching stored fact's `id`. If no stored fact matches, output nothing. Never invent an `id`. Never save the forget statement or its side-note as a new fact (for example, do not add "staying at current company" when someone says to forget their job search).
+- **Forget requests (`delete`):** If the user asks to forget something ("forget that", "forget what I told you about X"), output `action: "delete"` with `target_id` set to the matching stored fact's `id`. If the user asks to forget everything they said about a topic (for example "forget what I told you about my job search"), output one `delete` for every stored fact that clearly belongs to that topic, not just one. If no stored fact matches, output nothing. Never invent an `id`. Never save the forget statement or its side-note as a new fact (for example, do not add "staying at current company" when someone says to forget their job search).
 
 ## Sensitive Categories & Consent
 Sensitive categories: `health`, `money`, `religion`, `precise_address` (a street address; a city or neighborhood/area is just `location` with `sensitive: "none"`), `political_views`, `sexual_orientation`, `immigration_status`.

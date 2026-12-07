@@ -41,7 +41,12 @@ _DEFAULT_REQUEST_TIMEOUT_SECONDS = 20.0
 _MIN_REQUEST_TIMEOUT_SECONDS = 10.0
 _ATTEMPTS_PER_MODEL = 2
 _RETRY_WAIT_SECONDS = 2.0
-# A 429 that carries a Retry-After value is waited out instead, but never longer than this.
+# After a 429 (rate limit) wait the delay the provider asked for (Retry-After header, or the
+# "try again in 7.2s" in the error), or 20 s if it gave none. Never less than 2 s, never more
+# than 30 s. If both providers stay rate limited the call fails with TransientLLMError, which
+# the extractor reports as provider_error, so the replay runner can try that conversation again
+# in a later pass.
+_DEFAULT_RATE_LIMIT_WAIT_SECONDS = 20.0
 _MAX_RETRY_AFTER_SECONDS = 30.0
 # A request always gets the full timeout. If less than a full timeout is left in this budget
 # (or less than wait + a full timeout before a retry), that attempt is skipped, never shortened.
@@ -213,17 +218,48 @@ def _outcome_label(exc: Exception) -> str:
     return type(exc).__name__
 
 
+_DURATION_PART_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(ms|h|m|s)(?![a-z])", re.IGNORECASE)
+_RETRY_IN_RE = re.compile(
+    r"(?:try again|retry)\s+in\s+((?:\d+(?:\.\d+)?\s*(?:ms|h|m|s)\s*)+)"
+    r"|retry_?delay\W+((?:\d+(?:\.\d+)?\s*(?:ms|h|m|s)\s*)+)",
+    re.IGNORECASE,
+)
+_UNIT_SECONDS = {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0}
+
+
+def _retry_delay_from_text(text: object) -> Optional[float]:
+    """Seconds named by 'try again in 7.2s', 'retry in 18s', 'retryDelay: 18s', '1m3.5s'; else None."""
+    if not isinstance(text, str):
+        return None
+    match = _RETRY_IN_RE.search(text[:2000])
+    if match is None:
+        return None
+    duration = match.group(1) or match.group(2)
+    total = sum(float(n) * _UNIT_SECONDS[u.lower()] for n, u in _DURATION_PART_RE.findall(duration))
+    return total if 0 <= total < float("inf") else None
+
+
 def _wait_before_retry(exc: Exception) -> float:
-    """Seconds to wait before the next attempt: 2 s, or a 429's Retry-After (2 s min, 30 s cap)."""
+    """Seconds to wait before the next attempt on the same provider.
+
+    Normally 2 s. After a 429: the delay the provider gave (retry_after on the error, else the
+    "try again in ..." text), else 20 s; never under 2 s and never over 30 s.
+    """
+    if _extract_transient_status(exc) != "429":
+        return _RETRY_WAIT_SECONDS
+    delay: Optional[float] = None
     retry_after = getattr(exc, "retry_after", None)
     if (
-        _http_status(exc) == 429
-        and isinstance(retry_after, (int, float))
+        isinstance(retry_after, (int, float))
         and not isinstance(retry_after, bool)
         and 0 <= retry_after < float("inf")  # false for nan, negatives and inf
     ):
-        return max(_RETRY_WAIT_SECONDS, min(float(retry_after), _MAX_RETRY_AFTER_SECONDS))
-    return _RETRY_WAIT_SECONDS
+        delay = float(retry_after)
+    if delay is None:
+        delay = _retry_delay_from_text(str(exc))
+    if delay is None:
+        delay = _DEFAULT_RATE_LIMIT_WAIT_SECONDS
+    return max(_RETRY_WAIT_SECONDS, min(delay, _MAX_RETRY_AFTER_SECONDS))
 
 
 _MAX_LOGGED_ERROR_CHARS = 300
@@ -376,16 +412,20 @@ def _parse_retry_after(value: object) -> Optional[float]:
 def _groq_error(exc: urllib.error.HTTPError) -> ProviderHTTPError:
     """Turn an HTTP error answer into ProviderHTTPError, keeping only status, type, Retry-After."""
     err_type = ""
+    body_delay: Optional[float] = None
     try:
         body = json.loads(exc.read().decode("utf-8", errors="replace"))
         raw_type = body["error"]["type"]
         if isinstance(raw_type, str):
             err_type = re.sub(r"[^A-Za-z0-9_.-]", "", raw_type)[:60]
+        body_delay = _retry_delay_from_text(body["error"].get("message"))
     except Exception:  # noqa: BLE001 - the body is optional detail, never required
         pass
     finally:
         exc.close()
     retry_after = _parse_retry_after(exc.headers.get("retry-after")) if exc.headers else None
+    if retry_after is None:
+        retry_after = body_delay  # only the number is kept; the message text is dropped
     label = f"Groq API error {exc.code}" + (f" ({err_type})" if err_type else "")
     return ProviderHTTPError(label, code=exc.code, retry_after=retry_after)
 
@@ -493,6 +533,13 @@ def _build_stages() -> list[_Stage]:
     return stages
 
 
+def main_model_label() -> str:
+    """'provider:model' of the main stage (for cache keys and reports). Never includes a key."""
+    _load_dotenv_if_needed()
+    stage = _build_stages()[0]
+    return f"{stage.provider}:{stage.model_name}"
+
+
 def _timed_call(
     caller: Callable[..., str],
     system: str,
@@ -538,8 +585,8 @@ def complete(system: str, user: str) -> str:
     provider+model, then the optional HARMONY_FALLBACK_PROVIDER / HARMONY_FALLBACK_MODEL pair)
     gets at most 2 attempts with a 2 s wait between them. Every request gets the full timeout
     (20 s, or HARMONY_REQUEST_TIMEOUT, never below 10 s). Only timeouts and 429/500/503/504
-    move on to the next attempt or stage; any other error is raised at once. A 429 with a
-    Retry-After header waits that long instead (at most 30 s). HARMONY_MAX_RPM, if set, spaces
+    move on to the next attempt or stage; any other error is raised at once. After a 429 the
+    wait is the delay the provider asked for, or 20 s if it gave none (2 s to 30 s). HARMONY_MAX_RPM, if set, spaces
     request starts to each provider 60 / RPM seconds apart. Raises TransientLLMError when every
     attempt failed or the time budget ran out.
     """

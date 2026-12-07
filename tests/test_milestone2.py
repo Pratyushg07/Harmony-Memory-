@@ -393,7 +393,6 @@ class TestMilestone2(unittest.TestCase):
             RuntimeError("500 INTERNAL"),
             RuntimeError("503 UNAVAILABLE"),
             RuntimeError("504 DEADLINE"),
-            RuntimeError("429 RESOURCE_EXHAUSTED"),
             self._ApiError(503, "The model is overloaded"),
         ]
         for failure in failures:
@@ -681,19 +680,77 @@ class TestMilestone2(unittest.TestCase):
             (e(429, 7.5), 7.5),
             (e(429, 30), 30.0),
             (e(429, 100), 30.0),  # capped
-            (e(429, 0.5), 2.0),  # never shorter than the normal 2 s wait
+            (e(429, 0.5), 2.0),  # never shorter than 2 s
             (e(429, 0), 2.0),
-            (e(429, None), 2.0),  # header absent
-            (e(429, float("nan")), 2.0),
-            (e(429, -3), 2.0),
-            (e(429, "12"), 2.0),  # only numbers count; the HTTP layer parses the header
-            (e(503, 20), 2.0),  # Retry-After is only honoured for 429
+            (e(429, None), 20.0),  # no delay given: 20 s
+            (e(429, float("nan")), 20.0),
+            (e(429, -3), 20.0),
+            (e(429, "12"), 20.0),  # only numbers count; the HTTP layer parses the header
+            (e(503, 20), 2.0),  # a delay is only honoured for 429
         ]
         for failure, expected_wait in cases:
             with self.subTest(code=failure.code, retry_after=failure.retry_after):
                 result, _, _, sleeps, _ = self._run_complete([failure, "ok"])
                 self.assertEqual(result, "ok")
                 self.assertEqual(sleeps, [expected_wait])
+
+    def test_429_wait_comes_from_the_error_text_or_defaults_to_20_seconds(self) -> None:
+        cases = [
+            ("429 Rate limit reached. Please try again in 7.2s. Need more tokens?", 7.2),
+            ("429 Please retry in 18.5s.", 18.5),
+            ("429 RESOURCE_EXHAUSTED {'retryDelay': '13s'}", 13.0),
+            ("429 Rate limit. Please try again in 1m3.5s.", 30.0),  # 63.5 s, capped
+            ("429 Please try again in 250ms.", 2.0),  # under the 2 s floor
+            ("429 Please try again in 90s", 30.0),
+            ("429 RESOURCE_EXHAUSTED", 20.0),  # nothing to read: default
+            ("429 too many requests, try later", 20.0),
+        ]
+        for text, expected in cases:
+            with self.subTest(text=text):
+                result, _, _, sleeps, _ = self._run_complete([RuntimeError(text), "ok"])
+                self.assertEqual(result, "ok")
+                self.assertEqual(sleeps, [expected])
+
+    def test_429_default_wait_applies_to_gemini_style_errors_too(self) -> None:
+        result, _, _, sleeps, _ = self._run_complete([self._ApiError(429, "quota"), "ok"])
+        self.assertEqual((result, sleeps), ("ok", [20.0]))
+
+    def test_both_providers_rate_limited_gives_up_with_a_provider_error(self) -> None:
+        limited = lambda: self._ApiError(429, "slow down; retry in 4s")  # noqa: E731
+        _, error, calls, sleeps, elapsed = self._run_complete(
+            [limited(), limited(), limited(), limited(), "never"], fallback="fb"
+        )
+        self.assertIsInstance(error, llm.TransientLLMError)
+        self.assertEqual(len(calls), 4)  # two attempts on each, then no more
+        self.assertEqual(sleeps, [4.0, 4.0])  # waited before each retry, not before the fallback
+        self.assertIn("429", str(error))
+
+        from harmony_memory.extractor import extract_with_status
+
+        # the extractor reports it as a provider error (not an invalid answer)
+        def always_limited(system, user):
+            raise llm.TransientLLMError("Provider failed: 429 (a, 2 tries); 429 (b, 2 tries)")
+
+        out, reason = extract_with_status(
+            [{"role": "user", "content": "Hi"}], [], "2026-10-02T09:14:00+05:30", complete=always_limited
+        )
+        self.assertIsNone(out)
+        self.assertEqual(reason, "provider_error")
+
+    def test_prompt_has_the_milestone_3_rules(self) -> None:
+        text = (Path(__file__).resolve().parent.parent / "prompts" / "extractor.md").read_text()
+        for needle in (
+            "week to week",  # (a) volatile numbers
+            "UTC with no local offset",  # (a) expiry format
+            "one-off task details",  # (b) household size
+            "Never infer a family fact from a meal plan",
+            "looking for a new job",  # (c) ongoing situations
+            "just after the event",  # (d) upcoming events
+            "one `delete` for every stored fact that clearly belongs to that topic",  # (e)
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, text)
+        self.assertIn("{{ALLOWED_KEYS}}", text)
 
     def test_retry_after_wait_counts_against_the_time_budget(self) -> None:
         def rate_limited():
@@ -850,12 +907,20 @@ class TestMilestone2(unittest.TestCase):
         self.assertEqual(sleeps, [12.0])
         self.assertEqual(len(requests), 2)
 
-    def test_groq_429_retry_after_is_capped_and_missing_header_means_two_seconds(self) -> None:
-        for header, expected in ((" 90 ", 30.0), ("Wed, 21 Oct 2026 07:28:00 GMT", 2.0), (None, 2.0)):
+    def test_groq_429_retry_after_is_capped_and_missing_header_means_twenty_seconds(self) -> None:
+        for header, expected in ((" 90 ", 30.0), ("Wed, 21 Oct 2026 07:28:00 GMT", 20.0), (None, 20.0)):
             with self.subTest(header=header):
                 headers = {"Retry-After": header} if header is not None else {}
                 _, _, _, sleeps = self._run_groq([self._http_error(429, headers), self._groq_ok()])
                 self.assertEqual(sleeps, [expected])
+
+    def test_groq_429_reads_the_delay_from_the_body_when_there_is_no_header(self) -> None:
+        body = b'{"error": {"message": "Rate limit reached for model X. Please try again in 7.2s.", "type": "tokens"}}'
+        _, _, _, sleeps = self._run_groq([self._http_error(429, {}, body), self._groq_ok()])
+        self.assertEqual(sleeps, [7.2])
+        # the header wins over the body
+        _, _, _, sleeps = self._run_groq([self._http_error(429, {"Retry-After": "5"}, body), self._groq_ok()])
+        self.assertEqual(sleeps, [5.0])
 
     def test_groq_5xx_and_timeouts_are_retried_but_400_and_401_are_not(self) -> None:
         import urllib.error

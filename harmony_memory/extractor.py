@@ -6,10 +6,10 @@ import json
 import logging
 import re
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from . import llm
-from .config import ALLOWED_KEYS
+from .config import ABORT_INVALID_OUTPUT, ABORT_PROVIDER_ERROR, ALLOWED_KEYS
 from .models import CandidateAction, ExtractionOutput, Fact
 
 logger = logging.getLogger("harmony_memory.extractor")
@@ -146,19 +146,27 @@ def _parse_candidate_shape(item: Any) -> CandidateAction:
     )
 
 
-def extract_conversation(
+def extract_with_status(
     messages: list[dict[str, str]],
     existing_facts: list[Fact],
     started_at: str,
-) -> Optional[ExtractionOutput]:
-    """Run the extractor once (with 1 retry on invalid JSON/shape).
+    *,
+    complete: Optional[Callable[[str, str], str]] = None,
+) -> tuple[Optional[ExtractionOutput], Optional[str]]:
+    """Run the extractor once (with 1 retry on invalid JSON/shape) and say why it failed.
 
-    Returns None on invalid output or provider failure so the gate leaves the
-    conversation unprocessed. Logs only the error type on provider failure.
+    Returns (output, None) on success. On failure returns (None, reason) where reason is
+    ABORT_PROVIDER_ERROR if the model never gave a usable response (every call raised), or
+    ABORT_INVALID_OUTPUT if it answered but the answer was not valid. Logs only the error type.
+
+    complete: the function that talks to the model, (system, user) -> raw text. Defaults to
+    llm.complete; the replay runner passes a wrapper that keeps the raw answer for its cache.
     """
+    complete_fn = complete or llm.complete
     system_prompt = load_extractor_system_prompt()
     user_prompt = build_extractor_user_prompt(messages, existing_facts, started_at)
 
+    answered = False
     for attempt in range(2):
         prompt_to_send = user_prompt
         if attempt == 1:
@@ -168,13 +176,27 @@ def extract_conversation(
                 "Output ONLY the raw JSON object with no markdown or extra text."
             )
         try:
-            raw = llm.complete(system_prompt, prompt_to_send)
+            raw = complete_fn(system_prompt, prompt_to_send)
         except Exception as exc:
             logger.error("extractor_failed error_type=%s", type(exc).__name__)
-            return None
+            # A provider failure is not worth a second call: llm.complete already retried.
+            return None, (ABORT_INVALID_OUTPUT if answered else ABORT_PROVIDER_ERROR)
+        answered = True
 
         parsed = parse_extraction_json(raw)
         if parsed is not None:
-            return parsed
+            return parsed, None
 
-    return None
+    return None, ABORT_INVALID_OUTPUT
+
+
+def extract_conversation(
+    messages: list[dict[str, str]],
+    existing_facts: list[Fact],
+    started_at: str,
+) -> Optional[ExtractionOutput]:
+    """Run the extractor; return None on invalid output or provider failure.
+
+    Use extract_with_status when the caller needs to know which of the two it was.
+    """
+    return extract_with_status(messages, existing_facts, started_at)[0]
