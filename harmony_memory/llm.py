@@ -1,4 +1,4 @@
-"""Provider-isolated LLM completion interface (Gemini, Groq and a fake test provider)."""
+"""Provider-isolated LLM completion interface (Gemini, Groq, any OpenAI-compatible API, and a fake)."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import socket
 import ssl
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,13 +28,16 @@ from .problems import MISSING_KEY_MESSAGE
 
 logger = logging.getLogger("harmony_memory.llm")
 
-PROVIDERS: tuple[str, ...] = ("gemini", "groq", "fake")
+PROVIDERS: tuple[str, ...] = ("gemini", "groq", "openai_compat", "fake")
 
 # Model used when HARMONY_MODEL is not set (or, for a fallback provider, when
 # HARMONY_FALLBACK_MODEL is not set). HARMONY_MODEL only ever applies to the main provider.
 _DEFAULT_MODELS = {
     "gemini": "gemini-3.1-flash-lite",
     "groq": "openai/gpt-oss-120b",
+    # openai_compat has no default: the model name belongs to whichever server HARMONY_OPENAI_BASE_URL
+    # points at, so HARMONY_MODEL (main) or HARMONY_FALLBACK_MODEL (fallback) must name it.
+    "openai_compat": "",
     "fake": "fake",
 }
 _DEFAULT_MODEL = _DEFAULT_MODELS["gemini"]  # kept for older imports
@@ -80,7 +84,13 @@ _last_request_at: dict[str, float] = {}
 
 
 class MissingKeyError(RuntimeError):
-    """No API key is set. The message says what to do and never contains a value."""
+    """No API key (or, for openai_compat, no base URL) is set. The message says what to do and
+    never contains a value. variables names what is missing when the generic text would not
+    say it (openai_compat); it is empty for Gemini and Groq."""
+
+    def __init__(self, message: str = "", *, variables: str = "") -> None:
+        super().__init__(message)
+        self.variables = variables
 
 
 class KeyRejectedError(RuntimeError):
@@ -167,6 +177,8 @@ def _load_dotenv_if_needed() -> None:
     allowed = (
         "GEMINI_API_KEY",
         "GROQ_API_KEY",
+        "HARMONY_OPENAI_API_KEY",
+        "HARMONY_OPENAI_BASE_URL",
         "HARMONY_LLM_PROVIDER",
         "HARMONY_MODEL",
         "HARMONY_FALLBACK_PROVIDER",
@@ -379,13 +391,31 @@ _SECRET_PATTERNS = (
     # key=..., "api_key": ..., token: ..., authorization=... (a name followed by = or :)
     re.compile(r"""(?i)\b(api[_-]?key|key|token|authorization)(["']?\s*[=:]\s*["']?)[^\s&,;'"}]+"""),
 )
-_SECRET_ENV_VARS = ("GEMINI_API_KEY", "GROQ_API_KEY")
+_SECRET_ENV_VARS = ("GEMINI_API_KEY", "GROQ_API_KEY", "HARMONY_OPENAI_API_KEY")
+# user:password@ inside any URL
+_URL_CREDENTIALS_RE = re.compile(r"(?i)(\b[a-z][a-z0-9+.-]*://)[^/\s@]+@")
+
+
+def _base_url_secrets() -> list[str]:
+    """Pieces of HARMONY_OPENAI_BASE_URL that must never reach a log: the whole value (it may carry
+    credentials or a token in its query), the user name, the password and the query string."""
+    base = os.environ.get("HARMONY_OPENAI_BASE_URL", "").strip()
+    if not base:
+        return []
+    pieces = [base]
+    try:
+        parsed = urllib.parse.urlsplit(base)
+        pieces += [parsed.password or "", parsed.username or "", parsed.query]
+    except ValueError:
+        pass
+    return [piece for piece in pieces if len(piece) >= 4]
 
 
 def _scrub_error_text(exc: BaseException, *request_texts: str) -> str:
     """The exception's message as one short line, with API keys and request content removed.
 
-    Removed: the configured API keys, key-looking tokens (Bearer ..., gsk_..., AIza..., key=...),
+    Removed: the configured API keys, the configured base URL's credentials (and the URL itself
+    when it carries any), any user:password@ in a URL, key-looking tokens (Bearer ..., gsk_..., AIza..., key=...),
     the prompts themselves, and any 32+ character run copied from them. The result is cut to
     300 characters. Meant for logs only.
     """
@@ -394,6 +424,9 @@ def _scrub_error_text(exc: BaseException, *request_texts: str) -> str:
         secret = os.environ.get(var, "").strip()
         if len(secret) >= 6:
             text = text.replace(secret, "[key]")
+    for piece in _base_url_secrets():
+        text = text.replace(piece, "[base-url]")
+    text = _URL_CREDENTIALS_RE.sub(r"\1[credentials]@", text)
     for pattern in _SECRET_PATTERNS:
         if pattern.groups >= 2:
             text = pattern.sub(lambda m: f"{m.group(1)}{m.group(2)}[key]", text)
@@ -593,12 +626,113 @@ def _call_groq(
     return content if isinstance(content, str) else ""
 
 
+def _openai_error(exc: BaseException) -> ProviderHTTPError:
+    """Turn an openai library status error into ProviderHTTPError: status, short type, Retry-After
+    and the numbers of a 429. The provider's message text, the body and the URL are dropped."""
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict) and isinstance(body.get("error"), dict):
+        body = body["error"]
+    message = None
+    err_type = ""
+    if isinstance(body, dict):
+        message = body.get("message")
+        raw_type = body.get("type")
+        if isinstance(raw_type, str):
+            err_type = re.sub(r"[^A-Za-z0-9_.-]", "", raw_type)[:60]
+    rate_info = _parse_rate_limit_text(message)
+
+    retry_after: Optional[float] = None
+    try:
+        headers = exc.response.headers  # type: ignore[attr-defined]
+        retry_after = _parse_retry_after(headers.get("retry-after"))
+        if retry_after is None:
+            ms = _parse_retry_after(headers.get("retry-after-ms"))
+            retry_after = ms / 1000.0 if ms is not None else None
+    except Exception:  # noqa: BLE001 - headers are optional detail
+        pass
+    if retry_after is None:
+        retry_after = rate_info.delay
+
+    code = _http_status(exc) or 500
+    label = f"OpenAI-compatible API error {code}" + (f" ({err_type})" if err_type else "")
+    return ProviderHTTPError(label, code=code, retry_after=retry_after, rate_info=rate_info)
+
+
+def _call_openai_compat(
+    system: str,
+    user: str,
+    *,
+    model_override: Optional[str] = None,
+    timeout: float = _DEFAULT_REQUEST_TIMEOUT_SECONDS,
+) -> str:
+    """One chat request to any OpenAI-compatible server through the openai library.
+
+    Needs HARMONY_OPENAI_API_KEY and HARMONY_OPENAI_BASE_URL (environment first, then .env) and a
+    model name (HARMONY_MODEL for the main provider, HARMONY_FALLBACK_MODEL for the fallback). The
+    library's own retries are off: complete() is the only retry layer. Neither the key nor the base
+    URL is ever put in a message or a log line.
+    """
+    _load_dotenv_if_needed()
+    api_key = os.environ.get("HARMONY_OPENAI_API_KEY", "").strip()
+    base_url = os.environ.get("HARMONY_OPENAI_BASE_URL", "").strip()
+    missing = [
+        name for name, value in (("HARMONY_OPENAI_API_KEY", api_key), ("HARMONY_OPENAI_BASE_URL", base_url))
+        if not value
+    ]
+    if missing:
+        names = " and ".join(missing)
+        raise MissingKeyError(
+            f"{names} {'is' if len(missing) == 1 else 'are'} not set. "
+            "Add it to .env or the environment; see the README.",
+            variables=names,
+        )
+    model = _model_for("openai_compat", model_override)
+    if not model:
+        raise RuntimeError("No model named for openai_compat: set HARMONY_MODEL (or HARMONY_FALLBACK_MODEL)")
+
+    try:
+        import openai
+    except ImportError:
+        raise RuntimeError(
+            "The openai package is not installed; the openai_compat provider needs it (pip install openai)"
+        ) from None
+
+    try:
+        client = openai.OpenAI(api_key=api_key, base_url=base_url, timeout=timeout, max_retries=0)
+        response = client.chat.completions.create(
+            model=model,
+            messages=[
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            temperature=0,
+            response_format={"type": "json_object"},
+        )
+    except openai.APIStatusError as exc:
+        raise _openai_error(exc) from None
+    except openai.APITimeoutError:
+        raise TimeoutError("OpenAI-compatible request timed out") from None
+    except openai.APIConnectionError as exc:
+        # The underlying reason (certificate, DNS, refused...) says what is wrong; scrubbed so it
+        # holds no key and no credentials from the base URL.
+        reason = _scrub_error_text(exc.__cause__ or exc)
+        raise ConnectionError(f"OpenAI-compatible connection failed ({reason})") from None
+
+    try:
+        content = response.choices[0].message.content
+    except (AttributeError, IndexError, TypeError):
+        raise RuntimeError("Unexpected response shape from the OpenAI-compatible provider") from None
+    return content if isinstance(content, str) else ""
+
+
 def _caller_for(provider: str) -> Callable[..., str]:
     """The request function for a provider, looked up at call time so tests can patch it."""
     if provider == "gemini":
         return _call_gemini
     if provider == "groq":
         return _call_groq
+    if provider == "openai_compat":
+        return _call_openai_compat
     return _call_fake
 
 
@@ -625,6 +759,8 @@ def _build_stages() -> list[_Stage]:
     """
     provider = _check_provider(os.environ.get("HARMONY_LLM_PROVIDER", "gemini"), "HARMONY_LLM_PROVIDER")
     primary = _Stage(provider, _model_for(provider, None), None)
+    if not primary.model_name:
+        raise RuntimeError(f"HARMONY_MODEL must name the model for {provider} (it has no default model)")
     stages = [primary]
 
     fb_provider_raw = os.environ.get("HARMONY_FALLBACK_PROVIDER", "").strip()
@@ -635,6 +771,10 @@ def _build_stages() -> list[_Stage]:
         )
         if not fb_model and fb_provider != provider:
             fb_model = _DEFAULT_MODELS[fb_provider]
+            if not fb_model:
+                raise RuntimeError(
+                    f"HARMONY_FALLBACK_MODEL must name the model for {fb_provider} (it has no default model)"
+                )
         if fb_model and (fb_provider, fb_model) != (primary.provider, primary.model_name):
             stages.append(_Stage(fb_provider, fb_model, fb_model))
     return stages
@@ -695,7 +835,7 @@ def _timed_call(
 def complete(system: str, user: str) -> str:
     """Call the configured LLM provider and return the raw text response.
 
-    HARMONY_LLM_PROVIDER picks the provider (gemini, groq or fake). Each stage (the main
+    HARMONY_LLM_PROVIDER picks the provider (gemini, groq, openai_compat or fake). Each stage (the main
     provider+model, then the optional HARMONY_FALLBACK_PROVIDER / HARMONY_FALLBACK_MODEL pair)
     gets at most 2 attempts with a 2 s wait between them. Every request gets the full timeout
     (20 s, or HARMONY_REQUEST_TIMEOUT, never below 10 s). Only timeouts and 429/500/503/504
@@ -800,7 +940,7 @@ def _log_rejected_key(stage: "_Stage", status: int) -> None:
 def classify_failure(exc: BaseException) -> tuple[str, str]:
     """(category, cause) for an exception raised by complete(). The cause never has content."""
     if isinstance(exc, MissingKeyError):
-        return ABORT_MISSING_KEY, ""
+        return ABORT_MISSING_KEY, exc.variables
     if isinstance(exc, KeyRejectedError):
         return ABORT_KEY_REJECTED, exc.cause
     if isinstance(exc, TransientLLMError):

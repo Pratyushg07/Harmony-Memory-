@@ -39,6 +39,28 @@ ALLOWED_SCOPES: frozenset[str] = frozenset({"global", "topical"})
 ALLOWED_ORIGINS: frozenset[str] = frozenset({"explicit_request", "learned"})
 ALLOWED_ACTIONS: frozenset[str] = frozenset({"add", "replace", "delete"})
 
+# Gate backstop for religion: words that reveal a religious belief, practice or affiliation without
+# doubt. A candidate whose text has one of them as a whole word (any case) and whose consent is not
+# explicit is dropped as sensitive "religion", whatever label the model gave it. Keep it short and
+# conservative: no word that is also a common first name (Christian, Islam, Jain, Grace...), and no
+# word with an everyday meaning (orthodox, chapel, mass, fast). Matches are on whole words only.
+RELIGION_WORDS: tuple[str, ...] = (
+    # religions and what their followers are called
+    "Buddhism", "Buddhist", "Buddhists",
+    "Hinduism", "Hindu", "Hindus",
+    "Islamic", "Muslim", "Muslims",
+    "Sikhism", "Sikh", "Sikhs",
+    "Judaism", "Jewish", "Jew", "Jews",
+    "Jainism", "Jains",
+    "Christianity", "Christians", "Catholicism", "Catholic", "Catholics",
+    "Protestant", "Protestants", "Mormon", "Mormons",
+    # places of worship
+    "church", "churches", "temple", "temples", "mosque", "mosques",
+    "synagogue", "synagogues", "gurdwara", "gurdwaras",
+    # prayer
+    "prayer", "prayers", "pray", "prays", "praying",
+)
+
 # Why an extraction run was abandoned before any fact was written (GateReport.aborted_reason).
 # The conversation stays unprocessed and can be run again. Words for each: harmony_memory/problems.py
 ABORT_MISSING_KEY = "missing_key"  # no API key is set

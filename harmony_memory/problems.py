@@ -52,6 +52,9 @@ RESUME_ADVICE = (
 def explain(category: str, cause: Optional[str] = None) -> str:
     """One sentence (or two) saying why, and what to do. Never includes a value or content."""
     if category == ABORT_MISSING_KEY:
+        if cause:  # openai_compat names what is missing; Gemini and Groq use the agreed text
+            verb = "are" if " and " in cause else "is"
+            return f"{cause} {verb} not set. Add it to .env or the environment; see the README."
         return MISSING_KEY_MESSAGE
     if category == ABORT_KEY_REJECTED:
         return key_rejected_message(cause)

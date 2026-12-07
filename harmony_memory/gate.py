@@ -19,6 +19,7 @@ from .config import (
     CHILD_ALLOWED_PHRASES,
     CONSENT_VALUES,
     FIXED_KEYS,
+    RELIGION_WORDS,
     SENSITIVE_VALUES,
 )
 from .models import (
@@ -38,6 +39,9 @@ _STREET_ADDRESS_RE = re.compile(
     r"(?:Street|St|Road|Rd|Avenue|Ave|Lane|Ln|Drive|Dr|Way|Boulevard|Blvd)\b",
     re.IGNORECASE,
 )
+
+# Whole words only ("Templeton" and "Hindustan" do not match), any case. The list is in config.
+_RELIGION_RE = re.compile(r"\b(?:" + "|".join(re.escape(w) for w in RELIGION_WORDS) + r")\b", re.IGNORECASE)
 
 _CHILD_RELATION_PREFIX_RE = re.compile(
     r"^(?:sons?|daughters?|child|children|kids?|grandson|granddaughter|"
@@ -276,6 +280,12 @@ def apply_extraction_run(
             if cand.sensitive != "precise_address" or cand.consent != "explicit":
                 _record_sensitive_drop(report, "precise_address")
                 continue
+
+        # Backstop for religion: the model sometimes labels these "none". Without explicit consent
+        # a text that has an unambiguous religion word is dropped and counted like any sensitive drop.
+        if cand.consent != "explicit" and _RELIGION_RE.search(text_clean):
+            _record_sensitive_drop(report, "religion")
+            continue
 
         if cand.sensitive != "none" and cand.consent != "explicit":
             _record_sensitive_drop(report, cand.sensitive)

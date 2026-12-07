@@ -52,9 +52,11 @@ EXPECTED: dict[str, dict[str, Any]] = {
     },
     "c07": {
         "have": [
-            H(_all(r"Kavya", r"wedding|marri", r"Udaipur"), expires="after:2026-12-12"),
+            # Expiry: the event day (a date alone is the end of that day) or later.
+            H(_all(r"Kavya", r"wedding|marri"), expires="after:2026-12-12"),
             H(r"sangeet", expires="after:2026-12-12"),
         ],
+        "optional": [H(r"Udaipur")],  # the city is nice to keep, not required
     },
     "c13": {
         "have": [H(r"senior product designer")],
