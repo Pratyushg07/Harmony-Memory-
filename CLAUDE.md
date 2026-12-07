@@ -25,14 +25,5 @@ Only B and D call an LLM. The read path has no LLM and no embeddings: show all a
 - Stop after each milestone and show: files changed, test results, and the key code. The design is reviewed in a separate chat.
 
 ## Status
-Done: M1 store, schema, gate, tests. M2 extractor, llm.py, prompts/extractor.md, scripts/extract_one.py (commit 9fb9313). The c08 smoke test got Gemini 503 errors.
-Pending fixes (check the code for each, do only what is missing):
-1. extractor.py: no defaults for sensitive/consent/scope/origin; a missing label makes the candidate invalid.
-2. extractor.py: the parser checks shape only; the gate drops bad candidates one at a time.
-3. llm.py: load GEMINI_API_KEY and HARMONY_MODEL from .env independently.
-4. llm.py: retry 500/503/504/UNAVAILABLE like 429 (4 retries, waits 2/5/10/20 s), optional HARMONY_FALLBACK_MODEL; extract_conversation returns None on provider errors.
-5. Transcript sent to the extractor as a JSON array of {role, content}.
-6. prompts/extractor.md: JSON example uses origin "learned"; one-line meaning per key; "one specific thing not to save is not output"; sensitive field required; child fact written exactly "Has a young child."
-7. scripts/extract_one.py: --with-history flag (process earlier conversations of the same user first, ~4 s pause between calls).
-Then run c08, c12, c15, c16, and c20 and c25 with --with-history; report candidates, gate report, stored facts.
-Next: M3 replay runner over all 30 conversations plus checks against expected results; M4 live chat (read path, three tools, end-of-chat detection); M5 web chat plus Memory page under Settings (show expired facts too, labelled; a connection per request); M6 README (decisions, assumptions, cost, known limits, what was cut).
+Done: M1 store, schema, gate, tests. M2 extractor, llm.py (Gemini, retries, fallback), prompts/extractor.md, scripts/extract_one.py with --with-history. The parser fails a run only on a broken top-level shape. 34 tests pass.
+Next: run c08, c12, c15, c16, c20 and c25 through the extractor and review the output. Then M3 replay runner over all 30 conversations plus checks against expected results; M4 live chat (read path, three tools, end-of-chat detection); M5 web chat plus Memory page under Settings (show expired facts too, labelled; a connection per request); M6 README (decisions, assumptions, cost, known limits, what was cut).
