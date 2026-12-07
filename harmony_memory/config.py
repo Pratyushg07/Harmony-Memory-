@@ -1,0 +1,48 @@
+"""Configuration and constants for the Harmony memory layer."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+
+# Single source of truth for single-value keys (shared by extractor schema and gate)
+ALLOWED_KEYS: tuple[str, ...] = (
+    "name",
+    "birthday",
+    "location",
+    "distance_unit",
+    "reply_language",
+    "explanation_level",
+    "response_length",
+    "response_format",
+    "business_hours",
+)
+
+ALLOWED_KEYS_SET: frozenset[str] = frozenset(ALLOWED_KEYS)
+
+# Fixed keys are replaced only when correction=True or origin='explicit_request'
+FIXED_KEYS: frozenset[str] = frozenset({"name", "birthday"})
+
+SENSITIVE_CATEGORIES: tuple[str, ...] = (
+    "health",
+    "money",
+    "religion",
+    "precise_address",
+    "political_views",
+    "sexual_orientation",
+    "immigration_status",
+)
+
+SENSITIVE_VALUES: frozenset[str] = frozenset(("none",) + SENSITIVE_CATEGORIES)
+CONSENT_VALUES: frozenset[str] = frozenset({"explicit", "none"})
+ALLOWED_SCOPES: frozenset[str] = frozenset({"global", "topical"})
+ALLOWED_ORIGINS: frozenset[str] = frozenset({"explicit_request", "learned"})
+ALLOWED_ACTIONS: frozenset[str] = frozenset({"add", "replace", "delete"})
+
+
+@dataclass(frozen=True)
+class Settings:
+    db_path: str = os.environ.get("HARMONY_DB_PATH", "harmony_memory.db")
+    max_facts_per_user: int = int(os.environ.get("HARMONY_MAX_FACTS", "50"))
+    max_deletes_per_run: int = int(os.environ.get("HARMONY_MAX_DELETES_PER_RUN", "5"))
+    llm_model: str = os.environ.get("HARMONY_LLM_MODEL", "claude-3-5-haiku-latest")
