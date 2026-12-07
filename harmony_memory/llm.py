@@ -51,12 +51,15 @@ _MIN_REQUEST_TIMEOUT_SECONDS = 10.0
 _ATTEMPTS_PER_MODEL = 2
 _RETRY_WAIT_SECONDS = 2.0
 # After a 429 (rate limit) wait the delay the provider asked for (Retry-After header, or the
-# "try again in 7.2s" in the error), or 20 s if it gave none. Never less than 2 s, never more
-# than 30 s. If both providers stay rate limited the call fails with TransientLLMError, which
-# the extractor reports as rate_limited, so the replay runner can try that conversation again
-# in a later pass.
-_DEFAULT_RATE_LIMIT_WAIT_SECONDS = 20.0
-_MAX_RETRY_AFTER_SECONDS = 30.0
+# "try again in 12.03s" in the error) plus 1 s, never less than 5 s and never more than 65 s; if
+# it gave no number wait 30 s. If the request is larger than the limit itself (Requested above
+# Limit) retrying cannot help, so the stage is abandoned at once with no wait. If every provider
+# stays rate limited the call fails with TransientLLMError, which the extractor reports as
+# rate_limited, so the replay runner can try that conversation again in a later pass.
+_DEFAULT_RATE_LIMIT_WAIT_SECONDS = 30.0
+_RATE_LIMIT_EXTRA_SECONDS = 1.0
+_MIN_RATE_LIMIT_WAIT_SECONDS = 5.0
+_MAX_RATE_LIMIT_WAIT_SECONDS = 65.0
 # A request always gets the full timeout. If less than a full timeout is left in this budget
 # (or less than wait + a full timeout before a retry), that attempt is skipped, never shortened.
 _TOTAL_BUDGET_SECONDS = 90.0
@@ -116,17 +119,38 @@ class TransientLLMError(RuntimeError):
 RateLimitError = TransientLLMError
 
 
+@dataclass(frozen=True)
+class RateLimitInfo:
+    """Numbers read from a 429 message such as "Rate limit reached ... on tokens per minute
+    (TPM): Limit 8000, Used 6409, Requested 3195. Please try again in 12.03s." Only numbers and
+    the short kind are kept, never the text. kind is TPM, TPD, RPM, RPD or "other"."""
+
+    delay: Optional[float] = None
+    limit: Optional[int] = None
+    used: Optional[int] = None
+    requested: Optional[int] = None
+    kind: str = "other"
+
+
 class ProviderHTTPError(RuntimeError):
     """An HTTP error answer from a provider. Carries the status and any Retry-After seconds.
 
     The message holds the status and the provider's short error type only: never the
-    response body, the prompt or the key.
+    response body, the prompt or the key. rate_info holds the numbers read from a 429 body.
     """
 
-    def __init__(self, message: str, *, code: int, retry_after: Optional[float] = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: int,
+        retry_after: Optional[float] = None,
+        rate_info: Optional[RateLimitInfo] = None,
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.retry_after = retry_after
+        self.rate_info = rate_info
 
 
 def set_fake_responder(fn: Optional[Callable[[str, str], str]]) -> None:
@@ -281,11 +305,51 @@ def _retry_delay_from_text(text: object) -> Optional[float]:
     return total if 0 <= total < float("inf") else None
 
 
+_KIND_RE = re.compile(r"\((TPM|TPD|RPM|RPD)\)", re.IGNORECASE)
+_LIMIT_RE = re.compile(r"\bLimit\s+(\d{1,12})\b", re.IGNORECASE)
+_USED_RE = re.compile(r"\bUsed\s+(\d{1,12})\b", re.IGNORECASE)
+_REQUESTED_RE = re.compile(r"\bRequested\s+(\d{1,12})\b", re.IGNORECASE)
+
+
+def _parse_rate_limit_text(text: object) -> RateLimitInfo:
+    """Read the delay, Limit/Used/Requested numbers and kind out of a 429 message."""
+    if not isinstance(text, str):
+        return RateLimitInfo()
+    head = text[:2000]
+
+    def number(pattern: "re.Pattern[str]") -> Optional[int]:
+        match = pattern.search(head)
+        return int(match.group(1)) if match else None
+
+    kind_match = _KIND_RE.search(head)
+    return RateLimitInfo(
+        delay=_retry_delay_from_text(head),
+        limit=number(_LIMIT_RE),
+        used=number(_USED_RE),
+        requested=number(_REQUESTED_RE),
+        kind=kind_match.group(1).upper() if kind_match else "other",
+    )
+
+
+def _rate_limit_info(exc: BaseException) -> RateLimitInfo:
+    """Numbers for a 429: from rate_info on the error if it has one, else from its message."""
+    info = getattr(exc, "rate_info", None)
+    if isinstance(info, RateLimitInfo):
+        return info
+    return _parse_rate_limit_text(str(exc))
+
+
+def _request_exceeds_limit(info: RateLimitInfo) -> bool:
+    """True when the request alone is larger than the limit: no wait can make it fit."""
+    return info.limit is not None and info.requested is not None and info.requested > info.limit
+
+
 def _wait_before_retry(exc: Exception) -> float:
     """Seconds to wait before the next attempt on the same provider.
 
-    Normally 2 s. After a 429: the delay the provider gave (retry_after on the error, else the
-    "try again in ..." text), else 20 s; never under 2 s and never over 30 s.
+    Normally 2 s. After a 429: the delay the provider gave (Retry-After on the error, else the
+    "try again in ..." in the message) plus 1 s, at least 5 s and at most 65 s; 30 s if it gave
+    no number.
     """
     if _extract_transient_status(exc) != "429":
         return _RETRY_WAIT_SECONDS
@@ -298,10 +362,11 @@ def _wait_before_retry(exc: Exception) -> float:
     ):
         delay = float(retry_after)
     if delay is None:
-        delay = _retry_delay_from_text(str(exc))
+        delay = _rate_limit_info(exc).delay
     if delay is None:
-        delay = _DEFAULT_RATE_LIMIT_WAIT_SECONDS
-    return max(_RETRY_WAIT_SECONDS, min(delay, _MAX_RETRY_AFTER_SECONDS))
+        delay = _DEFAULT_RATE_LIMIT_WAIT_SECONDS - _RATE_LIMIT_EXTRA_SECONDS  # 30 s in total
+    return max(_MIN_RATE_LIMIT_WAIT_SECONDS,
+               min(delay + _RATE_LIMIT_EXTRA_SECONDS, _MAX_RATE_LIMIT_WAIT_SECONDS))
 
 
 _MAX_LOGGED_ERROR_CHARS = 300
@@ -454,22 +519,22 @@ def _parse_retry_after(value: object) -> Optional[float]:
 def _groq_error(exc: urllib.error.HTTPError) -> ProviderHTTPError:
     """Turn an HTTP error answer into ProviderHTTPError, keeping only status, type, Retry-After."""
     err_type = ""
-    body_delay: Optional[float] = None
+    rate_info = RateLimitInfo()
     try:
-        body = json.loads(exc.read().decode("utf-8", errors="replace"))
-        raw_type = body["error"]["type"]
+        error = json.loads(exc.read().decode("utf-8", errors="replace"))["error"]
+        rate_info = _parse_rate_limit_text(error.get("message"))  # before the type: it may be absent
+        raw_type = error.get("type")
         if isinstance(raw_type, str):
             err_type = re.sub(r"[^A-Za-z0-9_.-]", "", raw_type)[:60]
-        body_delay = _retry_delay_from_text(body["error"].get("message"))
     except Exception:  # noqa: BLE001 - the body is optional detail, never required
         pass
     finally:
         exc.close()
     retry_after = _parse_retry_after(exc.headers.get("retry-after")) if exc.headers else None
     if retry_after is None:
-        retry_after = body_delay  # only the number is kept; the message text is dropped
+        retry_after = rate_info.delay  # only numbers are kept; the message text is dropped
     label = f"Groq API error {exc.code}" + (f" ({err_type})" if err_type else "")
-    return ProviderHTTPError(label, code=exc.code, retry_after=retry_after)
+    return ProviderHTTPError(label, code=exc.code, retry_after=retry_after, rate_info=rate_info)
 
 
 def _call_groq(
@@ -602,6 +667,13 @@ def _timed_call(
         else:
             result = caller(system, user, model_override=stage.model_override, timeout=timeout)
     except Exception as exc:
+        if _extract_transient_status(exc) == "429":
+            # A rate-limit message is never logged; complete() logs its numbers as integers.
+            logger.info(
+                "llm_call provider=%s model=%s seconds=%.1f outcome=%s",
+                stage.provider, stage.model_name, _clock() - started, _outcome_label(exc),
+            )
+            raise
         logger.info(
             "llm_call provider=%s model=%s seconds=%.1f outcome=%s error=%r",
             stage.provider,
@@ -628,9 +700,10 @@ def complete(system: str, user: str) -> str:
     gets at most 2 attempts with a 2 s wait between them. Every request gets the full timeout
     (20 s, or HARMONY_REQUEST_TIMEOUT, never below 10 s). Only timeouts and 429/500/503/504
     move on to the next attempt or stage; any other error is raised at once. After a 429 the
-    wait is the delay the provider asked for, or 20 s if it gave none (2 s to 30 s). HARMONY_MAX_RPM, if set, spaces
-    request starts to each provider 60 / RPM seconds apart. Raises TransientLLMError when every
-    attempt failed or the time budget ran out.
+    wait is the delay the provider asked for plus 1 s (5 s to 65 s), or 30 s if it gave none;
+    if the request is larger than the limit, the next provider is tried at once.
+    HARMONY_MAX_RPM, if set, spaces request starts to each provider 60 / RPM seconds apart.
+    Raises TransientLLMError when every attempt failed or the time budget ran out.
     """
     _load_dotenv_if_needed()
     stages = _build_stages()
@@ -644,6 +717,7 @@ def complete(system: str, user: str) -> str:
     for stage in stages:
         caller = _caller_for(stage.provider)
         last_status: Optional[str] = None
+        request_too_large = False
         wait = _RETRY_WAIT_SECONDS
         tries = 0
         for attempt in range(_ATTEMPTS_PER_MODEL):
@@ -673,9 +747,24 @@ def complete(system: str, user: str) -> str:
                 last_status = status
                 seen_statuses.add(status)
                 wait = _wait_before_retry(exc)
+                if status == "429":
+                    info = _rate_limit_info(exc)
+                    too_large = _request_exceeds_limit(info)
+                    _log_rate_limit(stage, info, 0.0 if too_large else wait)
+                    if too_large:
+                        # The request alone is bigger than the limit: waiting and retrying the
+                        # same request cannot work. Go to the next provider now.
+                        logger.warning(
+                            "llm_request_too_large provider=%s model=%s limit=%d requested=%d "
+                            "action=next_provider_without_waiting",
+                            stage.provider, stage.model_name, info.limit, info.requested,
+                        )
+                        request_too_large = True
+                        break
         where = f"{stage.provider}:{stage.model_name}"
         if last_status is not None:
-            failures.append(f"{last_status} ({where}, {tries} {'try' if tries == 1 else 'tries'})")
+            note = ", request larger than the limit" if request_too_large else ""
+            failures.append(f"{last_status} ({where}, {tries} {'try' if tries == 1 else 'tries'}{note})")
         else:
             failures.append(f"no time left ({where})")
 
@@ -689,6 +778,19 @@ def complete(system: str, user: str) -> str:
         category = ABORT_PROVIDER_UNAVAILABLE
     cause = "; ".join(failures)
     raise TransientLLMError("Provider failed: " + cause, category=category, cause=cause)
+
+
+def _log_rate_limit(stage: "_Stage", info: RateLimitInfo, wait: float) -> None:
+    """One line for a 429: kind and the three integers from the message. Never the message."""
+
+    def show(value: Optional[int]) -> str:
+        return str(int(value)) if value is not None else "-"
+
+    logger.warning(
+        "llm_rate_limited provider=%s model=%s kind=%s limit=%s used=%s requested=%s wait=%.1f",
+        stage.provider, stage.model_name, info.kind, show(info.limit), show(info.used),
+        show(info.requested), wait,
+    )
 
 
 def _log_rejected_key(stage: "_Stage", status: int) -> None:
