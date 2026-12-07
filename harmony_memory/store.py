@@ -12,12 +12,15 @@ from .schema import get_connection, init_db
 
 
 def parse_iso(ts: str) -> datetime:
-    """Parse an ISO-8601 timestamp string into a timezone-aware datetime."""
-    normalized = ts.replace("Z", "+00:00")
+    """Parse an ISO-8601 date or timestamp into a UTC-aware datetime.
+
+    Handles date-only ('2027-01-15'), trailing 'Z', naive timestamps, and offsets.
+    """
+    normalized = ts.strip().replace("Z", "+00:00")
     dt = datetime.fromisoformat(normalized)
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 def is_expired(expires_at: Optional[str], now_iso: str) -> bool:

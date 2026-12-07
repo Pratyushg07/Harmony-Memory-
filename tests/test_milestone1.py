@@ -6,11 +6,12 @@ import logging
 import sqlite3
 import tempfile
 import unittest
+from datetime import timezone
 from pathlib import Path
 
 from harmony_memory.gate import apply_extraction_run
 from harmony_memory.models import CandidateAction, ExtractionOutput
-from harmony_memory.store import FactStore, select_facts_for_prompt
+from harmony_memory.store import FactStore, parse_iso, select_facts_for_prompt
 
 
 class TestMilestone1(unittest.TestCase):
@@ -707,6 +708,242 @@ class TestMilestone1(unittest.TestCase):
         self.assertNotIn(secret_text, "\n".join(cm.output))
         self.assertEqual(len(select_facts_for_prompt(self.store.get_all_facts("u1"), "2026-10-01T12:00:00+00:00")), 1)
         self.assertEqual(len(select_facts_for_prompt(self.store.get_all_facts("u1"), "2026-10-03T00:00:00+00:00")), 0)
+
+    def test_subject_format_validation(self) -> None:
+        res = apply_extraction_run(
+            self.store,
+            user_id="u1",
+            conversation_id="c07",
+            started_at="2026-10-08T21:40:00+05:30",
+            extraction=ExtractionOutput(
+                speaker_is_other=False,
+                do_not_save=False,
+                candidates=(
+                    CandidateAction(
+                        action="add", text="Kavya is getting married", subject="sister:Kavya",
+                        scope="topical", topics=("family",), origin="learned",
+                    ),
+                    CandidateAction(
+                        action="add", text="Bad no colon", subject="Kavya",
+                        scope="topical", topics=("family",), origin="learned",
+                    ),
+                    CandidateAction(
+                        action="add", text="Bad uppercase relation", subject="Sister:Kavya",
+                        scope="topical", topics=("family",), origin="learned",
+                    ),
+                    CandidateAction(
+                        action="add", text="Bad user colon", subject="user:Aarav",
+                        scope="topical", topics=("identity",), origin="learned",
+                    ),
+                    CandidateAction(
+                        action="add", text="Bad empty name", subject="friend:",
+                        scope="topical", topics=("family",), origin="learned",
+                    ),
+                ),
+            ),
+        )
+        self.assertEqual(len(res.added_ids), 1)
+        self.assertEqual(res.dropped_invalid_count, 4)
+        self.assertEqual(self.store.get_all_facts("u1")[0].subject, "sister:Kavya")
+
+    def test_child_plurals_and_extended_terms_blocked(self) -> None:
+        res = apply_extraction_run(
+            self.store,
+            user_id="u6",
+            conversation_id="c28",
+            started_at="2026-11-22T16:40:00+01:00",
+            extraction=ExtractionOutput(
+                speaker_is_other=False,
+                do_not_save=False,
+                candidates=(
+                    CandidateAction(
+                        action="add", text="Has two young children", subject="user",
+                        scope="topical", topics=("family",), origin="learned",
+                    ),
+                    CandidateAction(
+                        action="add", text="Has two kids", subject="user",
+                        scope="topical", topics=("family",), origin="learned",
+                    ),
+                    CandidateAction(
+                        action="add", text="My baby sleeps late", subject="user",
+                        scope="topical", topics=("family",), origin="learned",
+                    ),
+                    CandidateAction(
+                        action="add", text="Has grandchildren in Seattle", subject="user",
+                        scope="topical", topics=("family",), origin="learned",
+                    ),
+                    CandidateAction(
+                        action="add", text="Lives with stepson", subject="user",
+                        scope="topical", topics=("family",), origin="learned",
+                    ),
+                    CandidateAction(
+                        action="add", text="Has a young child", subject="user",
+                        scope="topical", topics=("family",), origin="learned",
+                    ),
+                ),
+            ),
+        )
+        self.assertEqual(len(res.added_ids), 1)
+        self.assertEqual(res.dropped_invalid_count, 5)
+        self.assertEqual(self.store.get_all_facts("u6")[0].text, "Has a young child")
+
+    def test_replace_key_owned_by_different_row_and_db_error_rollback(self) -> None:
+        # Row X (unkeyed) and Row Y (key='location')
+        r1 = apply_extraction_run(
+            self.store,
+            user_id="u1",
+            conversation_id="c01",
+            started_at="2026-10-02T09:14:00+05:30",
+            extraction=ExtractionOutput(
+                speaker_is_other=False,
+                do_not_save=False,
+                candidates=(
+                    CandidateAction(
+                        action="add", text="User is vegetarian", subject="user",
+                        scope="topical", topics=("food",), origin="learned",
+                    ),
+                    CandidateAction(
+                        action="add", text="User lives in Mumbai", subject="user",
+                        key="location", scope="topical", topics=("location",), origin="learned",
+                    ),
+                ),
+            ),
+        )
+        row_x_id, row_y_id = r1.added_ids[0], r1.added_ids[1]
+
+        # Replace targeting row_x_id but carrying key='location' -> redirects to row_y_id cleanly
+        r2 = apply_extraction_run(
+            self.store,
+            user_id="u1",
+            conversation_id="c19",
+            started_at="2026-11-02T08:50:00+05:30",
+            extraction=ExtractionOutput(
+                speaker_is_other=False,
+                do_not_save=False,
+                candidates=(
+                    CandidateAction(
+                        action="replace", target_id=row_x_id, text="User moved to Pune",
+                        subject="user", key="location", scope="topical",
+                        topics=("location",), origin="learned",
+                    ),
+                ),
+            ),
+        )
+        self.assertIsNone(r2.aborted_reason)
+        self.assertEqual(r2.replaced_ids, [row_y_id])
+        self.assertEqual(self.store.get_fact_by_id("u1", row_x_id).text, "User is vegetarian")
+        self.assertEqual(self.store.get_fact_by_id("u1", row_y_id).text, "User moved to Pune")
+
+        # Simulated DB IntegrityError via SQLite trigger -> rolls back, returns aborted_reason, leaves unprocessed
+        self.store.conn.execute(
+            "CREATE TRIGGER fail_insert BEFORE INSERT ON facts "
+            "BEGIN SELECT RAISE(ABORT, 'SECRET_DB_ERROR'); END;"
+        )
+        with self.assertLogs("harmony_memory.gate", level=logging.ERROR):
+            r3 = apply_extraction_run(
+                self.store,
+                user_id="u1",
+                conversation_id="c99",
+                started_at="2026-11-05T08:50:00+05:30",
+                extraction=ExtractionOutput(
+                    speaker_is_other=False,
+                    do_not_save=False,
+                    candidates=(
+                        CandidateAction(
+                            action="add", text="Should roll back", subject="user",
+                            scope="topical", topics=("misc",), origin="learned",
+                        ),
+                    ),
+                ),
+            )
+        self.assertEqual(r3.aborted_reason, "db_error:IntegrityError")
+        self.assertFalse(self.store.is_conversation_processed("c99"))
+
+    def test_parse_iso_all_shapes_utc_aware(self) -> None:
+        d_date = parse_iso("2027-01-15")
+        d_z = parse_iso("2027-01-15T10:00:00Z")
+        d_naive = parse_iso("2027-01-15T10:00:00")
+        d_offset = parse_iso("2026-10-02T09:14:00+05:30")
+
+        for dt in (d_date, d_z, d_naive, d_offset):
+            self.assertEqual(dt.tzinfo, timezone.utc)
+
+        # Comparable without TypeError
+        self.assertTrue(d_offset < d_date < d_z)
+        self.assertEqual(d_z, d_naive)
+
+        # Gate accepts date-only expires_at
+        res = apply_extraction_run(
+            self.store,
+            user_id="u4",
+            conversation_id="c30",
+            started_at="2026-11-25T21:00:00-05:00",
+            extraction=ExtractionOutput(
+                speaker_is_other=False,
+                do_not_save=False,
+                candidates=(
+                    CandidateAction(
+                        action="add", text="Editor deadline is Jan 15", subject="user",
+                        scope="topical", topics=("writing",), origin="learned",
+                        expires_at="2027-01-15",
+                    ),
+                ),
+            ),
+        )
+        self.assertEqual(len(res.added_ids), 1)
+
+    def test_expired_explicit_fact_is_evictable_live_explicit_is_not(self) -> None:
+        apply_extraction_run(
+            self.store,
+            user_id="u1",
+            conversation_id="c01",
+            started_at="2026-10-01T10:00:00+00:00",
+            extraction=ExtractionOutput(
+                speaker_is_other=False,
+                do_not_save=False,
+                candidates=(
+                    CandidateAction(
+                        action="add", text="Expired explicit fact", subject="user",
+                        scope="topical", topics=("event",), origin="explicit_request",
+                        expires_at="2026-10-02T00:00:00+00:00",
+                    ),
+                    CandidateAction(
+                        action="add", text="Live explicit fact", subject="user",
+                        scope="topical", topics=("work",), origin="explicit_request",
+                    ),
+                ),
+            ),
+            max_facts_per_user=2,
+        )
+
+        # At 2026-10-05, Expired explicit fact is evicted; Live explicit fact is kept;
+        # second new fact is dropped over cap since Live explicit cannot be evicted.
+        res2 = apply_extraction_run(
+            self.store,
+            user_id="u1",
+            conversation_id="c02",
+            started_at="2026-10-05T10:00:00+00:00",
+            extraction=ExtractionOutput(
+                speaker_is_other=False,
+                do_not_save=False,
+                candidates=(
+                    CandidateAction(
+                        action="add", text="New fact 1", subject="user",
+                        scope="global", topics=("style",), origin="learned",
+                    ),
+                    CandidateAction(
+                        action="add", text="New fact 2", subject="user",
+                        scope="topical", topics=("work",), origin="learned",
+                    ),
+                ),
+            ),
+            max_facts_per_user=2,
+        )
+        self.assertEqual(len(res2.evicted_ids), 1)
+        self.assertEqual(len(res2.added_ids), 1)
+        self.assertEqual(res2.dropped_over_cap_count, 1)
+        texts = {f.text for f in self.store.get_all_facts("u1")}
+        self.assertEqual(texts, {"Live explicit fact", "New fact 1"})
 
 
 if __name__ == "__main__":

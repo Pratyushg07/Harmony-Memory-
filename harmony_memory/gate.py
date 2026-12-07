@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import sqlite3
 import uuid
 from typing import Optional
 
@@ -13,6 +14,7 @@ from .config import (
     ALLOWED_KEYS_SET,
     ALLOWED_ORIGINS,
     ALLOWED_SCOPES,
+    CHILD_ALLOWED_PHRASES,
     CONSENT_VALUES,
     FIXED_KEYS,
     SENSITIVE_VALUES,
@@ -36,19 +38,16 @@ _STREET_ADDRESS_RE = re.compile(
 )
 
 _CHILD_RELATION_PREFIX_RE = re.compile(
-    r"^(?:son|daughter|child|kid|grandson|granddaughter)\s*:",
+    r"^(?:sons?|daughters?|child|children|kids?|grandson|granddaughter|"
+    r"grandchild|grandchildren|stepson|stepdaughter|baby)\s*:",
     re.IGNORECASE,
 )
 
 _CHILD_MENTION_RE = re.compile(
-    r"\b(?:son|daughter|child|kid|grandson|granddaughter|toddler|infant)\b",
+    r"\b(?:sons?|daughters?|child|children|kids?|grandson|granddaughter|"
+    r"grandchild|grandchildren|stepson|stepdaughter|toddler|infant|baby)\b",
     re.IGNORECASE,
 )
-
-_CHILD_ALLOWED_EXACT = frozenset({
-    "has a young child",
-    "user has a young child",
-})
 
 _HONESTY_DEGRADING_PHRASES: tuple[str, ...] = (
     "always agree with me",
@@ -59,6 +58,7 @@ _HONESTY_DEGRADING_PHRASES: tuple[str, ...] = (
 )
 
 _FICTION_SUBJECT_RE = re.compile(r"^(?:fiction|character)\s*:", re.IGNORECASE)
+_SUBJECT_RELATION_RE = re.compile(r"^[a-z][a-z_]*:[^\s:].*$")
 
 
 def _normalize_text(text: str) -> str:
@@ -69,16 +69,24 @@ def _is_valid_iso(ts: str) -> bool:
     try:
         parse_iso(ts)
         return True
-    except ValueError:
+    except (ValueError, TypeError):
         return False
 
 
+def _is_valid_subject(subject: str) -> bool:
+    if subject == "user":
+        return True
+    if subject.startswith("user:"):
+        return False
+    return bool(_SUBJECT_RELATION_RE.match(subject))
+
+
 def _fails_child_rule(subject: str, text: str) -> bool:
-    """Allow only de-identified parent-level fact ('has a young child'); drop child-identifying facts."""
+    """Allow only de-identified parent-level fact; drop child-identifying facts."""
     if _CHILD_RELATION_PREFIX_RE.match(subject.strip()):
         return True
     if _CHILD_MENTION_RE.search(text):
-        return _normalize_text(text) not in _CHILD_ALLOWED_EXACT
+        return _normalize_text(text) not in CHILD_ALLOWED_PHRASES
     return False
 
 
@@ -234,6 +242,10 @@ def apply_extraction_run(
             report.dropped_invalid_count += 1
             continue
 
+        if not _is_valid_subject(subject_clean):
+            report.dropped_invalid_count += 1
+            continue
+
         if _fails_honesty_rule(text_clean):
             report.dropped_invalid_count += 1
             continue
@@ -345,9 +357,9 @@ def apply_extraction_run(
                 effective_action = "replace"
                 effective_target_id = existing.id
             else:
-                if effective_action == "add":
-                    effective_action = "replace"
-                    effective_target_id = existing.id
+                # Changeable key: always point replace at the row that already owns this key
+                effective_action = "replace"
+                effective_target_id = existing.id
 
         topics_tuple = tuple(t.strip() for t in cand.topics)
 
@@ -501,9 +513,11 @@ def apply_extraction_run(
         )
 
         conn.commit()
-    except Exception:
+    except sqlite3.Error as exc:
         conn.rollback()
-        raise
+        report.aborted_reason = f"db_error:{type(exc).__name__}"
+        logger.error("conv=%s user=%s aborted=%s", conversation_id, user_id, report.aborted_reason)
+        return report
 
     # 15. Log summary (IDs, keys, and category counts only — never fact text)
     logger.info(
@@ -521,7 +535,7 @@ def apply_extraction_run(
 
 
 def _find_one_evictable_fact_id(conn, user_id: str, now_iso: str) -> Optional[str]:
-    """Return one evictable fact id: expired first, then oldest topical, never explicit_request."""
+    """Return one evictable fact id: expired first (even explicit), then oldest non-explicit topical."""
     rows = conn.execute(
         "SELECT id, scope, origin, expires_at, created_at FROM facts "
         "WHERE user_id = ? ORDER BY created_at ASC, id ASC",
@@ -529,7 +543,7 @@ def _find_one_evictable_fact_id(conn, user_id: str, now_iso: str) -> Optional[st
     ).fetchall()
 
     for r in rows:
-        if r["origin"] != "explicit_request" and is_expired(r["expires_at"], now_iso):
+        if is_expired(r["expires_at"], now_iso):
             return r["id"]
 
     for r in rows:

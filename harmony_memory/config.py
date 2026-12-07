@@ -39,6 +39,12 @@ ALLOWED_SCOPES: frozenset[str] = frozenset({"global", "topical"})
 ALLOWED_ORIGINS: frozenset[str] = frozenset({"explicit_request", "learned"})
 ALLOWED_ACTIONS: frozenset[str] = frozenset({"add", "replace", "delete"})
 
+# De-identified child phrases allowed under the child rule
+CHILD_ALLOWED_PHRASES: frozenset[str] = frozenset({
+    "has a young child",
+    "user has a young child",
+})
+
 
 @dataclass(frozen=True)
 class Settings:
