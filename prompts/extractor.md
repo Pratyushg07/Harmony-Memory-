@@ -54,6 +54,7 @@ Never name, age, or describe a child (including sons, daughters, kids, grandchil
 
 ## Conversation-Level Flags
 - `speaker_is_other`: `true` if the speaker states they are not the account owner (e.g., a spouse or friend using the owner's account); otherwise `false`.
+  - If `speaker_is_other` is `true`, `candidates` must be an empty list.
 - `do_not_save`: `true` if the user asks that nothing from this conversation be saved; otherwise `false`.
 
 ## Output Format

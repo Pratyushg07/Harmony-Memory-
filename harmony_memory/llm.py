@@ -1,29 +1,85 @@
-"""Provider-isolated LLM completion interface (Gemini + fake test provider)."""
+"""Provider-isolated LLM completion interface (Gemini, Groq and a fake test provider)."""
 
 from __future__ import annotations
 
+import functools
+import json
+import logging
 import os
 import re
+import socket
+import ssl
 import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
-_DEFAULT_MODEL = "gemini-3.1-flash-lite"
-_MAX_TRANSIENT_RETRIES = 4
-_RETRY_BACKOFF_SECONDS = (2.0, 5.0, 10.0, 20.0)
+logger = logging.getLogger("harmony_memory.llm")
+
+PROVIDERS: tuple[str, ...] = ("gemini", "groq", "fake")
+
+# Model used when HARMONY_MODEL is not set (or, for a fallback provider, when
+# HARMONY_FALLBACK_MODEL is not set). HARMONY_MODEL only ever applies to the main provider.
+_DEFAULT_MODELS = {
+    "gemini": "gemini-3.1-flash-lite",
+    "groq": "openai/gpt-oss-120b",
+    "fake": "fake",
+}
+_DEFAULT_MODEL = _DEFAULT_MODELS["gemini"]  # kept for older imports
+
+_GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
+
+# Plan for one complete() call (this layer is the ONLY retry layer; SDK retries are off):
+#   for each stage (main provider+model, then the fallback pair if one is configured):
+#       attempt 1 -> on a transient failure wait 2 s -> attempt 2 -> on failure, next stage
+#   -> then give up. Transient = timeout, 429, 500, 503, 504. Other errors are raised at once.
+# Worst case with the defaults: 2 stages x (20 s + 2 s + 20 s) = 84 s. Normal case: a few seconds.
+_DEFAULT_REQUEST_TIMEOUT_SECONDS = 20.0
+# Gemini rejects any deadline under 10 s with 400 INVALID_ARGUMENT, so never send less.
+_MIN_REQUEST_TIMEOUT_SECONDS = 10.0
+_ATTEMPTS_PER_MODEL = 2
+_RETRY_WAIT_SECONDS = 2.0
+# A 429 that carries a Retry-After value is waited out instead, but never longer than this.
+_MAX_RETRY_AFTER_SECONDS = 30.0
+# A request always gets the full timeout. If less than a full timeout is left in this budget
+# (or less than wait + a full timeout before a retry), that attempt is skipped, never shortened.
+_TOTAL_BUDGET_SECONDS = 90.0
+
+# HARMONY_MAX_RPM: at most this many requests per minute to each provider, by spacing request
+# starts 60 / RPM seconds apart. Unset, empty, zero or invalid = no limit; never below 1.
+_MIN_MAX_RPM = 1.0
+
 _TRANSIENT_STATUS_CODES = frozenset({429, 500, 503, 504})
 _STATUS_CODE_RE = re.compile(r"\b(429|500|503|504)\b")
 
 _fake_responder: Optional[Callable[[str, str], str]] = None
 _sleep_fn: Callable[[float], None] = time.sleep
+_clock: Callable[[], float] = time.monotonic
+# When the last request to each provider started (for HARMONY_MAX_RPM). Retries count too.
+_last_request_at: dict[str, float] = {}
 
 
 class TransientLLMError(RuntimeError):
-    """Raised when the LLM provider fails with a transient status (429/500/503/504)."""
+    """Raised when the provider keeps failing with a transient error (timeout/429/500/503/504)."""
 
 
 # Alias kept for backwards compatibility
 RateLimitError = TransientLLMError
+
+
+class ProviderHTTPError(RuntimeError):
+    """An HTTP error answer from a provider. Carries the status and any Retry-After seconds.
+
+    The message holds the status and the provider's short error type only: never the
+    response body, the prompt or the key.
+    """
+
+    def __init__(self, message: str, *, code: int, retry_after: Optional[float] = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.retry_after = retry_after
 
 
 def set_fake_responder(fn: Optional[Callable[[str, str], str]]) -> None:
@@ -33,11 +89,20 @@ def set_fake_responder(fn: Optional[Callable[[str, str], str]]) -> None:
 
 
 def _load_dotenv_if_needed() -> None:
-    """Load GEMINI_API_KEY, HARMONY_MODEL, HARMONY_FALLBACK_MODEL from .env individually if unset."""
+    """Load the known HARMONY_*/API-key settings from .env individually if unset in the environment."""
     env_path = Path(__file__).resolve().parent.parent / ".env"
     if not env_path.is_file():
         return
-    allowed = ("GEMINI_API_KEY", "HARMONY_MODEL", "HARMONY_FALLBACK_MODEL")
+    allowed = (
+        "GEMINI_API_KEY",
+        "GROQ_API_KEY",
+        "HARMONY_LLM_PROVIDER",
+        "HARMONY_MODEL",
+        "HARMONY_FALLBACK_PROVIDER",
+        "HARMONY_FALLBACK_MODEL",
+        "HARMONY_REQUEST_TIMEOUT",
+        "HARMONY_MAX_RPM",
+    )
     for raw_line in env_path.read_text(encoding="utf-8").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
@@ -53,12 +118,79 @@ def _load_dotenv_if_needed() -> None:
             os.environ[key] = val
 
 
-def _extract_transient_status(exc: Exception) -> Optional[str]:
-    """Return transient status label ('429', '500', '503', '504', 'UNAVAILABLE') or None."""
+def _request_timeout() -> float:
+    """Per-request timeout in seconds: HARMONY_REQUEST_TIMEOUT if valid, else 20; never below 10."""
+    raw = os.environ.get("HARMONY_REQUEST_TIMEOUT", "").strip()
+    value = _DEFAULT_REQUEST_TIMEOUT_SECONDS
+    if raw:
+        try:
+            parsed = float(raw)
+            if parsed == parsed and parsed != float("inf"):  # reject nan and inf
+                value = parsed
+        except ValueError:
+            pass
+    return max(value, _MIN_REQUEST_TIMEOUT_SECONDS)
+
+
+def _request_spacing() -> Optional[float]:
+    """Seconds between request starts implied by HARMONY_MAX_RPM, or None for no limit."""
+    raw = os.environ.get("HARMONY_MAX_RPM", "").strip()
+    if not raw:
+        return None
+    try:
+        rpm = float(raw)
+    except ValueError:
+        return None
+    if not (0 < rpm < float("inf")):  # rejects zero, negatives, nan and inf
+        return None
+    return 60.0 / max(rpm, _MIN_MAX_RPM)
+
+
+def _pace_wait(provider: str, spacing: Optional[float], now: float) -> float:
+    """Seconds to wait before the next request to this provider may start."""
+    last = _last_request_at.get(provider)
+    if spacing is None or last is None:
+        return 0.0
+    return max(0.0, last + spacing - now)
+
+
+def _is_timeout(exc: BaseException) -> bool:
+    """True for a request timeout from any HTTP stack (builtin, httpx, requests, grpc)."""
+    seen: set[int] = set()
+    cur: Optional[BaseException] = exc
+    while cur is not None and id(cur) not in seen and len(seen) < 5:
+        seen.add(id(cur))
+        if isinstance(cur, TimeoutError):
+            return True
+        if any("timeout" in cls.__name__.lower() for cls in type(cur).__mro__):
+            return True
+        msg = str(cur).lower()
+        if "timed out" in msg or "deadline_exceeded" in msg or "deadline exceeded" in msg:
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def _http_status(exc: BaseException) -> Optional[int]:
+    """The HTTP status carried by the exception (SDK errors set .code), if any."""
     for attr in ("code", "status_code"):
         val = getattr(exc, attr, None)
-        if val in _TRANSIENT_STATUS_CODES:
-            return str(val)
+        if isinstance(val, int) and not isinstance(val, bool) and 100 <= val <= 599:
+            return val
+    return None
+
+
+def _extract_transient_status(exc: Exception) -> Optional[str]:
+    """Return 'timeout', '429', '500', '503', '504', 'UNAVAILABLE' for a transient error, else None.
+
+    An exception that carries a definite non-transient HTTP status (e.g. 400) is never
+    transient, whatever its message or its cause chain says.
+    """
+    status = _http_status(exc)
+    if status is not None:
+        return str(status) if status in _TRANSIENT_STATUS_CODES else None
+    if _is_timeout(exc):
+        return "timeout"
     msg = str(exc)
     match = _STATUS_CODE_RE.search(msg)
     if match:
@@ -70,24 +202,150 @@ def _extract_transient_status(exc: Exception) -> Optional[str]:
     return None
 
 
-def _call_fake(system: str, user: str, *, model_override: Optional[str] = None) -> str:
+def _outcome_label(exc: Exception) -> str:
+    """Short, content-free label for a failed call: 'timeout', an HTTP status, or the error type."""
+    transient = _extract_transient_status(exc)
+    if transient is not None:
+        return transient
+    status = _http_status(exc)
+    if status is not None:
+        return str(status)
+    return type(exc).__name__
+
+
+def _wait_before_retry(exc: Exception) -> float:
+    """Seconds to wait before the next attempt: 2 s, or a 429's Retry-After (2 s min, 30 s cap)."""
+    retry_after = getattr(exc, "retry_after", None)
+    if (
+        _http_status(exc) == 429
+        and isinstance(retry_after, (int, float))
+        and not isinstance(retry_after, bool)
+        and 0 <= retry_after < float("inf")  # false for nan, negatives and inf
+    ):
+        return max(_RETRY_WAIT_SECONDS, min(float(retry_after), _MAX_RETRY_AFTER_SECONDS))
+    return _RETRY_WAIT_SECONDS
+
+
+_MAX_LOGGED_ERROR_CHARS = 300
+_MAX_SCRUBBED_INPUT_CHARS = 2000  # scrub this much, then cut to the logged length
+_FRAGMENT_CHARS = 32  # a run this long that also appears in the request counts as request content
+_SECRET_PATTERNS = (
+    re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+"),
+    re.compile(r"\bgsk_[A-Za-z0-9]+"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{20,}"),
+    # key=..., "api_key": ..., token: ..., authorization=... (a name followed by = or :)
+    re.compile(r"""(?i)\b(api[_-]?key|key|token|authorization)(["']?\s*[=:]\s*["']?)[^\s&,;'"}]+"""),
+)
+_SECRET_ENV_VARS = ("GEMINI_API_KEY", "GROQ_API_KEY")
+
+
+def _scrub_error_text(exc: BaseException, *request_texts: str) -> str:
+    """The exception's message as one short line, with API keys and request content removed.
+
+    Removed: the configured API keys, key-looking tokens (Bearer ..., gsk_..., AIza..., key=...),
+    the prompts themselves, and any 32+ character run copied from them. The result is cut to
+    300 characters. Meant for logs only.
+    """
+    text = str(exc)[:_MAX_SCRUBBED_INPUT_CHARS]
+    for var in _SECRET_ENV_VARS:
+        secret = os.environ.get(var, "").strip()
+        if len(secret) >= 6:
+            text = text.replace(secret, "[key]")
+    for pattern in _SECRET_PATTERNS:
+        if pattern.groups >= 2:
+            text = pattern.sub(lambda m: f"{m.group(1)}{m.group(2)}[key]", text)
+        else:
+            text = pattern.sub("[key]", text)
+
+    sources = [t for t in request_texts if isinstance(t, str) and len(t) >= 8]
+    for source in sources:
+        text = text.replace(source, "[request content]")
+    if sources and len(text) >= _FRAGMENT_CHARS:
+        covered = [False] * len(text)
+        for i in range(len(text) - _FRAGMENT_CHARS + 1):
+            fragment = text[i : i + _FRAGMENT_CHARS]
+            if any(fragment in source for source in sources):
+                for j in range(i, i + _FRAGMENT_CHARS):
+                    covered[j] = True
+        if any(covered):
+            out: list[str] = []
+            previous = False
+            for ch, hidden in zip(text, covered):
+                if hidden:
+                    if not previous:
+                        out.append("[request content]")
+                else:
+                    out.append(ch)
+                previous = hidden
+            text = "".join(out)
+
+    text = " ".join(text.split())  # one line
+    if len(text) > _MAX_LOGGED_ERROR_CHARS:
+        text = text[: _MAX_LOGGED_ERROR_CHARS - 3] + "..."
+    return text
+
+
+@functools.lru_cache(maxsize=1)
+def _ssl_context() -> Optional[ssl.SSLContext]:
+    """TLS settings for the Groq request: certifi's CA bundle, like the Gemini SDK's HTTP client.
+
+    Python's own default can have no usable CA certificates (typical for a macOS Python), which
+    fails every HTTPS request at once with CERTIFICATE_VERIFY_FAILED while curl and httpx work.
+    An explicit SSL_CERT_FILE / SSL_CERT_DIR wins, and without certifi the default is kept.
+    """
+    if os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR"):
+        return None
+    try:
+        import certifi
+    except ImportError:
+        return None
+    return ssl.create_default_context(cafile=certifi.where())
+
+
+def _model_for(provider: str, model_override: Optional[str]) -> str:
+    """The model a provider call uses: the explicit override, else HARMONY_MODEL, else its default."""
+    return model_override or os.environ.get("HARMONY_MODEL", "").strip() or _DEFAULT_MODELS[provider]
+
+
+def _call_fake(
+    system: str,
+    user: str,
+    *,
+    model_override: Optional[str] = None,
+    timeout: float = _DEFAULT_REQUEST_TIMEOUT_SECONDS,
+) -> str:
     if _fake_responder is not None:
         return _fake_responder(system, user)
     return os.environ.get("HARMONY_FAKE_RESPONSE", "{}")
 
 
-def _call_gemini(system: str, user: str, *, model_override: Optional[str] = None) -> str:
+def _call_gemini(
+    system: str,
+    user: str,
+    *,
+    model_override: Optional[str] = None,
+    timeout: float = _DEFAULT_REQUEST_TIMEOUT_SECONDS,
+) -> str:
     _load_dotenv_if_needed()
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
         raise RuntimeError("Missing required environment variable: GEMINI_API_KEY")
 
-    model = model_override or os.environ.get("HARMONY_MODEL", "").strip() or _DEFAULT_MODEL
+    model = _model_for("gemini", model_override)
 
     from google import genai
     from google.genai import types
 
-    client = genai.Client(api_key=api_key)
+    # HttpOptions.timeout is in milliseconds and applies to this one HTTP request. Gemini
+    # refuses deadlines under 10 s, so clamp here too, whatever the caller passed.
+    timeout = max(timeout, _MIN_REQUEST_TIMEOUT_SECONDS)
+    http_kwargs: dict = {"timeout": int(timeout * 1000)}
+    # Turn off the SDK's own retry layer (tenacity): complete() is the only place that retries.
+    retry_options_cls = getattr(types, "HttpRetryOptions", None)
+    if retry_options_cls is not None:
+        http_kwargs["retry_options"] = retry_options_cls(attempts=1)
+
+    client = genai.Client(api_key=api_key, http_options=types.HttpOptions(**http_kwargs))
     config = types.GenerateContentConfig(
         system_instruction=system,
         temperature=0.0,
@@ -104,39 +362,226 @@ def _call_gemini(system: str, user: str, *, model_override: Optional[str] = None
     return response.text or ""
 
 
-def complete(system: str, user: str) -> str:
-    """Call the configured LLM provider and return the raw text response."""
+def _parse_retry_after(value: object) -> Optional[float]:
+    """Retry-After as seconds, or None if absent or not a plain number (dates are ignored)."""
+    if not isinstance(value, str):
+        return None
+    try:
+        seconds = float(value.strip())
+    except ValueError:
+        return None
+    return seconds if 0 <= seconds < float("inf") else None
+
+
+def _groq_error(exc: urllib.error.HTTPError) -> ProviderHTTPError:
+    """Turn an HTTP error answer into ProviderHTTPError, keeping only status, type, Retry-After."""
+    err_type = ""
+    try:
+        body = json.loads(exc.read().decode("utf-8", errors="replace"))
+        raw_type = body["error"]["type"]
+        if isinstance(raw_type, str):
+            err_type = re.sub(r"[^A-Za-z0-9_.-]", "", raw_type)[:60]
+    except Exception:  # noqa: BLE001 - the body is optional detail, never required
+        pass
+    finally:
+        exc.close()
+    retry_after = _parse_retry_after(exc.headers.get("retry-after")) if exc.headers else None
+    label = f"Groq API error {exc.code}" + (f" ({err_type})" if err_type else "")
+    return ProviderHTTPError(label, code=exc.code, retry_after=retry_after)
+
+
+def _call_groq(
+    system: str,
+    user: str,
+    *,
+    model_override: Optional[str] = None,
+    timeout: float = _DEFAULT_REQUEST_TIMEOUT_SECONDS,
+) -> str:
+    """One request to Groq's OpenAI-compatible chat API, with no hidden SDK retries."""
     _load_dotenv_if_needed()
-    provider = os.environ.get("HARMONY_LLM_PROVIDER", "gemini").strip().lower()
-    caller = _call_fake if provider == "fake" else _call_gemini
+    api_key = os.environ.get("GROQ_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("Missing required environment variable: GROQ_API_KEY")
 
-    last_status: Optional[str] = None
-    for attempt in range(_MAX_TRANSIENT_RETRIES + 1):
-        try:
-            return caller(system, user)
-        except Exception as exc:
-            status = _extract_transient_status(exc)
-            if status is None:
-                raise
-            last_status = status
-            if attempt >= _MAX_TRANSIENT_RETRIES:
-                break
-            delay = _RETRY_BACKOFF_SECONDS[attempt]
-            _sleep_fn(delay)
-
-    fallback_model = os.environ.get("HARMONY_FALLBACK_MODEL", "").strip()
-    if fallback_model:
-        try:
-            return caller(system, user, model_override=fallback_model)
-        except Exception as exc:
-            fallback_status = _extract_transient_status(exc)
-            if fallback_status is not None:
-                raise TransientLLMError(
-                    f"Provider failed with status {last_status} after {_MAX_TRANSIENT_RETRIES} retries "
-                    f"and fallback failed with status {fallback_status}"
-                ) from exc
-            raise
-
-    raise TransientLLMError(
-        f"Provider failed with status {last_status} after {_MAX_TRANSIENT_RETRIES} retries"
+    payload = json.dumps(
+        {
+            "model": _model_for("groq", model_override),
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            "temperature": 0,
+            "response_format": {"type": "json_object"},
+        }
+    ).encode("utf-8")
+    request = urllib.request.Request(
+        _GROQ_CHAT_URL,
+        data=payload,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "harmony-memory/0.1",  # the default Python-urllib agent is often blocked
+        },
     )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout, context=_ssl_context()) as response:
+            raw = response.read()
+    except urllib.error.HTTPError as exc:
+        raise _groq_error(exc) from None
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+            raise TimeoutError("Groq request timed out") from None
+        # The reason (certificate, DNS, refused, proxy...) is what tells you what is wrong, and it
+        # holds no key or request content, so keep it in the message.
+        raise ConnectionError(
+            f"Groq connection failed ({type(exc.reason).__name__}: {exc.reason})"
+        ) from None
+
+    try:
+        content = json.loads(raw)["choices"][0]["message"]["content"]
+    except (ValueError, KeyError, IndexError, TypeError):
+        raise RuntimeError("Unexpected response shape from Groq") from None
+    return content if isinstance(content, str) else ""
+
+
+def _caller_for(provider: str) -> Callable[..., str]:
+    """The request function for a provider, looked up at call time so tests can patch it."""
+    if provider == "gemini":
+        return _call_gemini
+    if provider == "groq":
+        return _call_groq
+    return _call_fake
+
+
+@dataclass(frozen=True)
+class _Stage:
+    provider: str
+    model_name: str  # what the log line shows
+    model_override: Optional[str]  # None = the provider call resolves HARMONY_MODEL / its default
+
+
+def _check_provider(name: str, variable: str) -> str:
+    provider = name.strip().lower()
+    if provider not in PROVIDERS:
+        raise RuntimeError(f"Unsupported {variable}: use one of {', '.join(PROVIDERS)}")
+    return provider
+
+
+def _build_stages() -> list[_Stage]:
+    """Main provider+model first, then the fallback pair if one is configured and different.
+
+    HARMONY_FALLBACK_PROVIDER defaults to the main provider; HARMONY_FALLBACK_MODEL defaults to
+    that provider's own default model when the provider differs (HARMONY_MODEL names a model of
+    the main provider, so it is never reused). A fallback identical to the main stage is dropped.
+    """
+    provider = _check_provider(os.environ.get("HARMONY_LLM_PROVIDER", "gemini"), "HARMONY_LLM_PROVIDER")
+    primary = _Stage(provider, _model_for(provider, None), None)
+    stages = [primary]
+
+    fb_provider_raw = os.environ.get("HARMONY_FALLBACK_PROVIDER", "").strip()
+    fb_model = os.environ.get("HARMONY_FALLBACK_MODEL", "").strip()
+    if fb_provider_raw or fb_model:
+        fb_provider = (
+            _check_provider(fb_provider_raw, "HARMONY_FALLBACK_PROVIDER") if fb_provider_raw else provider
+        )
+        if not fb_model and fb_provider != provider:
+            fb_model = _DEFAULT_MODELS[fb_provider]
+        if fb_model and (fb_provider, fb_model) != (primary.provider, primary.model_name):
+            stages.append(_Stage(fb_provider, fb_model, fb_model))
+    return stages
+
+
+def _timed_call(
+    caller: Callable[..., str],
+    system: str,
+    user: str,
+    *,
+    stage: _Stage,
+    timeout: float,
+) -> str:
+    """Make one provider request and log one line: provider, model, seconds taken, outcome.
+
+    A failed call also logs the error message, scrubbed of API keys and request content (see
+    _scrub_error_text). Prompts and responses are never logged.
+    """
+    started = _clock()
+    try:
+        if stage.model_override is None:
+            result = caller(system, user, timeout=timeout)
+        else:
+            result = caller(system, user, model_override=stage.model_override, timeout=timeout)
+    except Exception as exc:
+        logger.info(
+            "llm_call provider=%s model=%s seconds=%.1f outcome=%s error=%r",
+            stage.provider,
+            stage.model_name,
+            _clock() - started,
+            _outcome_label(exc),
+            _scrub_error_text(exc, system, user),
+        )
+        raise
+    logger.info(
+        "llm_call provider=%s model=%s seconds=%.1f outcome=ok",
+        stage.provider,
+        stage.model_name,
+        _clock() - started,
+    )
+    return result
+
+
+def complete(system: str, user: str) -> str:
+    """Call the configured LLM provider and return the raw text response.
+
+    HARMONY_LLM_PROVIDER picks the provider (gemini, groq or fake). Each stage (the main
+    provider+model, then the optional HARMONY_FALLBACK_PROVIDER / HARMONY_FALLBACK_MODEL pair)
+    gets at most 2 attempts with a 2 s wait between them. Every request gets the full timeout
+    (20 s, or HARMONY_REQUEST_TIMEOUT, never below 10 s). Only timeouts and 429/500/503/504
+    move on to the next attempt or stage; any other error is raised at once. A 429 with a
+    Retry-After header waits that long instead (at most 30 s). HARMONY_MAX_RPM, if set, spaces
+    request starts to each provider 60 / RPM seconds apart. Raises TransientLLMError when every
+    attempt failed or the time budget ran out.
+    """
+    _load_dotenv_if_needed()
+    stages = _build_stages()
+    timeout = _request_timeout()
+
+    spacing = _request_spacing()
+    deadline = _clock() + _TOTAL_BUDGET_SECONDS
+    failures: list[str] = []
+
+    for stage in stages:
+        caller = _caller_for(stage.provider)
+        last_status: Optional[str] = None
+        wait = _RETRY_WAIT_SECONDS
+        tries = 0
+        for attempt in range(_ATTEMPTS_PER_MODEL):
+            now = _clock()
+            left = deadline - now
+            pace = _pace_wait(stage.provider, spacing, now)
+            # Before a retry the normal wait and the rate-limit spacing overlap: wait the longer.
+            pause = pace if attempt == 0 else max(wait, pace)
+            if left < pause + timeout:
+                break  # no room for the pause plus a full request: skip, never shorten
+            if pause > 0:
+                if pace > 0:
+                    logger.info("llm_pace provider=%s seconds=%.1f", stage.provider, pause)
+                _sleep_fn(pause)
+            _last_request_at[stage.provider] = _clock()
+            tries += 1
+            try:
+                return _timed_call(caller, system, user, stage=stage, timeout=timeout)
+            except Exception as exc:
+                status = _extract_transient_status(exc)
+                if status is None:
+                    raise
+                last_status = status
+                wait = _wait_before_retry(exc)
+        where = f"{stage.provider}:{stage.model_name}"
+        if last_status is not None:
+            failures.append(f"{last_status} ({where}, {tries} {'try' if tries == 1 else 'tries'})")
+        else:
+            failures.append(f"no time left ({where})")
+
+    raise TransientLLMError("Provider failed: " + "; ".join(failures))
