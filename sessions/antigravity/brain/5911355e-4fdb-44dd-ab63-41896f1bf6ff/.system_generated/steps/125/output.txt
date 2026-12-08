@@ -1,0 +1,109 @@
+Created At: 2026-12-07T22:23:03+05:30
+Completed At: 2026-12-07T22:23:09+05:30
+Command exited with code 1.
+
+There were sandbox errors that may or may not be related to the failure. If you think the failure is because of running in the sandbox, you can run the command again with `BypassSandbox` set to true to request explicit user permission.
+
+Command output:
+Traceback (most recent call last):
+  File "/Users/pratyushgupta/projects/Harmony/.venv/lib/python3.12/site-packages/httpx2/_transports/default.py", line 95, in map_httpcore_exceptions
+    yield
+  File "/Users/pratyushgupta/projects/Harmony/.venv/lib/python3.12/site-packages/httpx2/_transports/default.py", line 246, in handle_request
+    resp = self._pool.handle_request(req)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/pratyushgupta/projects/Harmony/.venv/lib/python3.12/site-packages/httpcore2/_sync/connection_pool.py", line 251, in handle_request
+    raise exc from None
+  File "/Users/pratyushgupta/projects/Harmony/.venv/lib/python3.12/site-packages/httpcore2/_sync/connection_pool.py", line 233, in handle_request
+    response = connection.handle_request(pool_request.request)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/pratyushgupta/projects/Harmony/.venv/lib/python3.12/site-packages/httpcore2/_sync/connection.py", line 96, in handle_request
+    raise exc
+  File "/Users/pratyushgupta/projects/Harmony/.venv/lib/python3.12/site-packages/httpcore2/_sync/connection.py", line 76, in handle_request
+    stream = self._connect(request)
+             ^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/pratyushgupta/projects/Harmony/.venv/lib/python3.12/site-packages/httpcore2/_sync/connection.py", line 119, in _connect
+    stream = self._network_backend.connect_tcp(**kwargs)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/pratyushgupta/projects/Harmony/.venv/lib/python3.12/site-packages/httpcore2/_backends/sync.py", line 204, in connect_tcp
+    with map_exceptions(exc_map):
+  File "/Library/Frameworks/Python.framework/Versions/3.12/lib/python3.12/contextlib.py", line 155, in __exit__
+    self.gen.throw(value)
+  File "/Users/pratyushgupta/projects/Harmony/.venv/lib/python3.12/site-packages/httpcore2/_exceptions.py", line 16, in map_exceptions
+    raise to_exc(exc) from exc
+httpcore2.ConnectError: [Errno 8] nodename nor servname provided, or not known
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "/Users/pratyushgupta/projects/Harmony/scripts/extract_one.py", line 110, in <module>
+    raise SystemExit(main())
+                     ^^^^^^
+  File "/Users/pratyushgupta/projects/Harmony/scripts/extract_one.py", line 62, in main
+    extraction = extract_conversation(
+                 ^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/pratyushgupta/projects/Harmony/harmony_memory/extractor.py", line 201, in extract_conversation
+    raw = llm.complete(system_prompt, prompt_to_send)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/pratyushgupta/projects/Harmony/harmony_memory/llm.py", line 100, in complete
+    return caller(system, user)
+           ^^^^^^^^^^^^^^^^^^^^
+  File "/Users/pratyushgupta/projects/Harmony/harmony_memory/llm.py", line 85, in _call_gemini
+    response = client.models.generate_content(
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/pratyushgupta/projects/Harmony/.venv/lib/python3.12/site-packages/google/genai/models.py", line 6183, in generate_content
+    response = self._generate_content_with_continuation(
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/pratyushgupta/projects/Harmony/.venv/lib/python3.12/site-packages/google/genai/models.py", line 6024, in _generate_content_with_continuation
+    response = self._generate_content(
+               ^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/pratyushgupta/projects/Harmony/.venv/lib/python3.12/site-packages/google/genai/models.py", line 4552, in _generate_content
+    response = self._api_client.request(
+               ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/pratyushgupta/projects/Harmony/.venv/lib/python3.12/site-packages/google/genai/_api_client.py", line 2386, in request
+    response = self._request(http_request, http_options, stream=False)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/pratyushgupta/projects/Harmony/.venv/lib/python3.12/site-packages/google/genai/_api_client.py", line 2162, in _request
+    return self._retry(self._request_once, http_request, stream)  # type: ignore[no-any-return]
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/pratyushgupta/projects/Harmony/.venv/lib/python3.12/site-packages/tenacity/__init__.py", line 470, in __call__
+    do = self.iter(retry_state=retry_state)
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/pratyushgupta/projects/Harmony/.venv/lib/python3.12/site-packages/tenacity/__init__.py", line 371, in iter
+    result = action(retry_state)
+             ^^^^^^^^^^^^^^^^^^^
+  File "/Users/pratyushgupta/projects/Harmony/.venv/lib/python3.12/site-packages/tenacity/__init__.py", line 413, in exc_check
+    raise retry_exc.reraise()
+          ^^^^^^^^^^^^^^^^^^^
+  File "/Users/pratyushgupta/projects/Harmony/.venv/lib/python3.12/site-packages/tenacity/__init__.py", line 184, in reraise
+    raise self.last_attempt.result()
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Library/Frameworks/Python.framework/Versions/3.12/lib/python3.12/concurrent/futures/_base.py", line 449, in result
+    return self.__get_result()
+           ^^^^^^^^^^^^^^^^^^^
+  File "/Library/Frameworks/Python.framework/Versions/3.12/lib/python3.12/concurrent/futures/_base.py", line 401, in __get_result
+    raise self._exception
+  File "/Users/pratyushgupta/projects/Harmony/.venv/lib/python3.12/site-packages/tenacity/__init__.py", line 473, in __call__
+    result = fn(*args, **kwargs)
+             ^^^^^^^^^^^^^^^^^^^
+  File "/Users/pratyushgupta/projects/Harmony/.venv/lib/python3.12/site-packages/google/genai/_api_client.py", line 2138, in _request_once
+    response = self._httpx_client.send(httpx_request, stream=stream)  # type: ignore[union-attr, arg-type]
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/pratyushgupta/projects/Harmony/.venv/lib/python3.12/site-packages/httpx2/_client.py", line 977, in send
+    response = self._send_handling_auth(
+               ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/pratyushgupta/projects/Harmony/.venv/lib/python3.12/site-packages/httpx2/_client.py", line 1005, in _send_handling_auth
+    response = self._send_handling_redirects(
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/pratyushgupta/projects/Harmony/.venv/lib/python3.12/site-packages/httpx2/_client.py", line 1040, in _send_handling_redirects
+    response = self._send_single_request(request)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/pratyushgupta/projects/Harmony/.venv/lib/python3.12/site-packages/httpx2/_client.py", line 1073, in _send_single_request
+    response = transport.handle_request(request)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/pratyushgupta/projects/Harmony/.venv/lib/python3.12/site-packages/httpx2/_transports/default.py", line 245, in handle_request
+    with map_httpcore_exceptions():
+  File "/Library/Frameworks/Python.framework/Versions/3.12/lib/python3.12/contextlib.py", line 155, in __exit__
+    self.gen.throw(value)
+  File "/Users/pratyushgupta/projects/Harmony/.venv/lib/python3.12/site-packages/httpx2/_transports/default.py", line 112, in map_httpcore_exceptions
+    raise mapped_exc(message) from exc
+httpx2.ConnectError: [Errno 8] nodename nor servname provided, or not known

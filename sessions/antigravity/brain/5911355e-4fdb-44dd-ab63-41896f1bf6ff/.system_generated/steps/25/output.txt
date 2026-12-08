@@ -1,0 +1,22 @@
+Created At: 2026-12-07T21:47:39+05:30
+Completed At: 2026-12-07T21:47:40+05:30
+Command exited with code 0.
+
+Command output:
+test_add_and_hard_delete_single_and_all (test_milestone1.TestMilestone1.test_add_and_hard_delete_single_and_all) ... ok
+test_adversarial_and_fiction_and_unknown_labels_dropped (test_milestone1.TestMilestone1.test_adversarial_and_fiction_and_unknown_labels_dropped) ... ok
+test_children_guard_blocks_identifying_allows_deidentified (test_milestone1.TestMilestone1.test_children_guard_blocks_identifying_allows_deidentified) ... ok
+test_delete_cap_aborts_entire_transaction (test_milestone1.TestMilestone1.test_delete_cap_aborts_entire_transaction) ... conv=c02 user=u1 aborted=delete_cap_exceeded:2>1
+ok
+test_expiry_hiding_and_cap_eviction_order (test_milestone1.TestMilestone1.test_expiry_hiding_and_cap_eviction_order) ... ok
+test_key_conflicts_changeable_vs_fixed (test_milestone1.TestMilestone1.test_key_conflicts_changeable_vs_fixed) ... ok
+test_no_fact_text_in_gate_logs (test_milestone1.TestMilestone1.test_no_fact_text_in_gate_logs) ... ok
+test_other_speaker_and_do_not_save_store_nothing (test_milestone1.TestMilestone1.test_other_speaker_and_do_not_save_store_nothing) ... ok
+test_secure_delete_pragma_enabled (test_milestone1.TestMilestone1.test_secure_delete_pragma_enabled) ... ok
+test_sensitive_requires_explicit_consent_and_reports_counts_only (test_milestone1.TestMilestone1.test_sensitive_requires_explicit_consent_and_reports_counts_only) ... ok
+test_street_address_blocked_area_allowed (test_milestone1.TestMilestone1.test_street_address_blocked_area_allowed) ... ok
+
+----------------------------------------------------------------------
+Ran 11 tests in 0.048s
+
+OK

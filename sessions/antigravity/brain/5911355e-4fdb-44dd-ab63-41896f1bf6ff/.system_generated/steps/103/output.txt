@@ -1,0 +1,6 @@
+Created At: 2026-12-07T22:21:27+05:30
+Completed At: 2026-12-07T22:21:29+05:30
+Command exited with code 0.
+
+Command output:
+['THINKING_LEVEL_UNSPECIFIED', 'MINIMAL', 'LOW', 'MEDIUM', 'HIGH', 'XHIGH']

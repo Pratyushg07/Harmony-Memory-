@@ -1,0 +1,24 @@
+Created At: 2026-12-07T21:57:24+05:30
+Completed At: 2026-12-07T21:57:25+05:30
+Command exited with code 0.
+
+Command output:
+test_cap_eviction_and_drop_new_when_only_protected_remain (test_milestone1.TestMilestone1.test_cap_eviction_and_drop_new_when_only_protected_remain) ... ok
+test_child_rule_allows_deidentified_without_consent_blocks_identifying (test_milestone1.TestMilestone1.test_child_rule_allows_deidentified_without_consent_blocks_identifying) ... ok
+test_delete_cap_aborts_and_leaves_unprocessed (test_milestone1.TestMilestone1.test_delete_cap_aborts_and_leaves_unprocessed) ... ok
+test_delete_only_needs_id_check (test_milestone1.TestMilestone1.test_delete_only_needs_id_check) ... ok
+test_existing_fixed_vs_changeable_key_conflicts (test_milestone1.TestMilestone1.test_existing_fixed_vs_changeable_key_conflicts) ... ok
+test_intra_run_duplicates_and_key_clashes (test_milestone1.TestMilestone1.test_intra_run_duplicates_and_key_clashes) ... ok
+test_invalid_extractor_output_leaves_unprocessed (test_milestone1.TestMilestone1.test_invalid_extractor_output_leaves_unprocessed) ... conv=c_bad user=u1 aborted=invalid_extractor_output
+ok
+test_other_speaker_and_do_not_save_mark_processed_and_store_nothing (test_milestone1.TestMilestone1.test_other_speaker_and_do_not_save_mark_processed_and_store_nothing) ... ok
+test_secure_delete_and_forget_really_removes_fact (test_milestone1.TestMilestone1.test_secure_delete_and_forget_really_removes_fact) ... ok
+test_select_facts_hides_expired_and_logs_no_text (test_milestone1.TestMilestone1.test_select_facts_hides_expired_and_logs_no_text) ... ok
+test_sensitive_requires_explicit_consent_and_reports_counts_only (test_milestone1.TestMilestone1.test_sensitive_requires_explicit_consent_and_reports_counts_only) ... ok
+test_street_address_fiction_honesty_unknown_labels_and_past_expiry_dropped (test_milestone1.TestMilestone1.test_street_address_fiction_honesty_unknown_labels_and_past_expiry_dropped) ... ok
+test_unique_key_index_and_created_at_uses_started_at (test_milestone1.TestMilestone1.test_unique_key_index_and_created_at_uses_started_at) ... ok
+
+----------------------------------------------------------------------
+Ran 13 tests in 0.045s
+
+OK

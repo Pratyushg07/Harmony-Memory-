@@ -1,0 +1,17 @@
+Created At: 2026-12-07T21:57:44+05:30
+Completed At: 2026-12-07T21:57:52+05:30
+Command exited with code 0.
+
+Command output:
+Initialized empty Git repository in /Users/pratyushgupta/projects/Harmony/.git/
+[main (root-commit) d568d3a] Milestone 1: schema, store, gate, delete, and unit tests
+ 9 files changed, 1592 insertions(+)
+ create mode 100644 .gitignore
+ create mode 100644 harmony_memory/__init__.py
+ create mode 100644 harmony_memory/config.py
+ create mode 100644 harmony_memory/gate.py
+ create mode 100644 harmony_memory/models.py
+ create mode 100644 harmony_memory/schema.py
+ create mode 100644 harmony_memory/store.py
+ create mode 100644 tests/__init__.py
+ create mode 100644 tests/test_milestone1.py

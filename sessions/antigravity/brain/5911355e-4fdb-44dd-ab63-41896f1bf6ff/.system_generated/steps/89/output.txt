@@ -1,0 +1,9 @@
+Created At: 2026-12-07T22:20:26+05:30
+Completed At: 2026-12-07T22:20:28+05:30
+Command exited with code 0.
+
+Command output:
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+ModuleNotFoundError: No module named 'google.genai'
+.env exists

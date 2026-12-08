@@ -1,0 +1,7 @@
+Created At: 2026-12-07T22:21:22+05:30
+Completed At: 2026-12-07T22:21:23+05:30
+Command exited with code 0.
+
+Command output:
+annotation=Union[ThinkingLevel, NoneType] required=False default=None alias='thinkingLevel' alias_priority=1 description='Optional. The number of thoughts tokens that the model should generate.'
+<enum 'ThinkingLevel'>

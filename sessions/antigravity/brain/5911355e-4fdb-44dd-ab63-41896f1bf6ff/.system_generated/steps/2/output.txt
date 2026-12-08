@@ -1,0 +1,8 @@
+Created At: 2026-12-07T21:42:09+05:30
+Completed At: 2026-12-07T21:42:10+05:30
+Command exited with code 0.
+
+Command output:
+total 0
+drwxr-xr-x  2 pratyushgupta  staff   64 Dec  7 21:41 .
+drwxr-xr-x  7 pratyushgupta  staff  224 Dec  7 21:41 ..

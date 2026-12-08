@@ -1,0 +1,14 @@
+Created At: 2026-12-07T22:24:12+05:30
+Completed At: 2026-12-07T22:24:22+05:30
+Command exited with code 0.
+
+Command output:
+[main 9fb9313] Milestone 2: llm.py, extractor.py, prompts/extractor.md, dev script, and unit tests
+ 9 files changed, 724 insertions(+), 1 deletion(-)
+ create mode 100644 .env.example
+ create mode 100644 conversations.jsonl
+ create mode 100644 harmony_memory/extractor.py
+ create mode 100644 harmony_memory/llm.py
+ create mode 100644 prompts/extractor.md
+ create mode 100644 scripts/extract_one.py
+ create mode 100644 tests/test_milestone2.py

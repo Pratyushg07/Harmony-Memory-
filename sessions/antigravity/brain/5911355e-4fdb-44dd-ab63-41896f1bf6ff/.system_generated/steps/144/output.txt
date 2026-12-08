@@ -1,0 +1,204 @@
+Created At: 2026-12-07T22:28:23+05:30
+Completed At: 2026-12-07T22:28:25+05:30
+Command exited with code 1.
+
+There were sandbox errors that may or may not be related to the failure. If you think the failure is because of running in the sandbox, you can run the command again with `BypassSandbox` set to true to request explicit user permission.
+
+Command output:
+test_cap_eviction_and_drop_new_when_only_protected_remain (test_milestone1.TestMilestone1.test_cap_eviction_and_drop_new_when_only_protected_remain) ... FAIL
+test_child_plurals_and_extended_terms_blocked (test_milestone1.TestMilestone1.test_child_plurals_and_extended_terms_blocked) ... FAIL
+test_child_rule_allows_deidentified_without_consent_blocks_identifying (test_milestone1.TestMilestone1.test_child_rule_allows_deidentified_without_consent_blocks_identifying) ... ok
+test_date_only_expires_at_end_of_day (test_milestone1.TestMilestone1.test_date_only_expires_at_end_of_day) ... FAIL
+test_delete_always_wins_over_replace_regardless_of_order (test_milestone1.TestMilestone1.test_delete_always_wins_over_replace_regardless_of_order) ... ERROR
+test_delete_cap_aborts_and_leaves_unprocessed (test_milestone1.TestMilestone1.test_delete_cap_aborts_and_leaves_unprocessed) ... ERROR
+test_delete_only_needs_id_check (test_milestone1.TestMilestone1.test_delete_only_needs_id_check) ... ERROR
+test_existing_fixed_vs_changeable_key_conflicts (test_milestone1.TestMilestone1.test_existing_fixed_vs_changeable_key_conflicts) ... FAIL
+test_expired_explicit_fact_is_evictable_live_explicit_is_not (test_milestone1.TestMilestone1.test_expired_explicit_fact_is_evictable_live_explicit_is_not) ... FAIL
+test_intra_run_duplicates_and_key_clashes (test_milestone1.TestMilestone1.test_intra_run_duplicates_and_key_clashes) ... FAIL
+test_invalid_extractor_output_leaves_unprocessed (test_milestone1.TestMilestone1.test_invalid_extractor_output_leaves_unprocessed) ... conv=c_bad user=u1 aborted=invalid_extractor_output
+ok
+test_invalid_started_at_aborts_unprocessed (test_milestone1.TestMilestone1.test_invalid_started_at_aborts_unprocessed) ... ok
+test_other_speaker_and_do_not_save_mark_processed_and_store_nothing (test_milestone1.TestMilestone1.test_other_speaker_and_do_not_save_mark_processed_and_store_nothing) ... ok
+test_parse_iso_all_shapes_utc_aware (test_milestone1.TestMilestone1.test_parse_iso_all_shapes_utc_aware) ... FAIL
+test_replace_key_owned_by_different_row_and_db_error_rollback (test_milestone1.TestMilestone1.test_replace_key_owned_by_different_row_and_db_error_rollback) ... ERROR
+test_rollback_clears_report_lists (test_milestone1.TestMilestone1.test_rollback_clears_report_lists) ... ERROR
+test_same_day_date_only_expires_at_not_dropped (test_milestone1.TestMilestone1.test_same_day_date_only_expires_at_not_dropped) ... FAIL
+test_secure_delete_and_forget_really_removes_fact (test_milestone1.TestMilestone1.test_secure_delete_and_forget_really_removes_fact) ... FAIL
+test_select_facts_hides_expired_and_logs_no_text (test_milestone1.TestMilestone1.test_select_facts_hides_expired_and_logs_no_text) ... FAIL
+test_sensitive_requires_explicit_consent_and_reports_counts_only (test_milestone1.TestMilestone1.test_sensitive_requires_explicit_consent_and_reports_counts_only) ... ok
+test_street_address_fiction_honesty_unknown_labels_and_past_expiry_dropped (test_milestone1.TestMilestone1.test_street_address_fiction_honesty_unknown_labels_and_past_expiry_dropped) ... FAIL
+test_subject_format_validation (test_milestone1.TestMilestone1.test_subject_format_validation) ... FAIL
+test_trailing_punctuation_and_quotes_normalized (test_milestone1.TestMilestone1.test_trailing_punctuation_and_quotes_normalized) ... FAIL
+test_unique_key_index_and_created_at_uses_started_at (test_milestone1.TestMilestone1.test_unique_key_index_and_created_at_uses_started_at) ... FAIL
+test_bad_json_retries_once_then_returns_invalid_leaving_unprocessed (test_milestone2.TestMilestone2.test_bad_json_retries_once_then_returns_invalid_leaving_unprocessed) ... conv=c_bad_json user=u1 aborted=invalid_extractor_output
+ok
+test_dotenv_loads_model_even_when_api_key_already_set (test_milestone2.TestMilestone2.test_dotenv_loads_model_even_when_api_key_already_set) ... ok
+test_fenced_json_is_parsed (test_milestone2.TestMilestone2.test_fenced_json_is_parsed) ... ok
+test_missing_sensitive_field_is_not_defaulted_and_gate_drops_it (test_milestone2.TestMilestone2.test_missing_sensitive_field_is_not_defaulted_and_gate_drops_it) ... ok
+test_one_bad_candidate_among_good_ones_keeps_good_candidate (test_milestone2.TestMilestone2.test_one_bad_candidate_among_good_ones_keeps_good_candidate) ... ok
+test_prompt_includes_allowed_keys_facts_with_ids_now_and_json_transcript (test_milestone2.TestMilestone2.test_prompt_includes_allowed_keys_facts_with_ids_now_and_json_transcript) ... ok
+test_real_provider_fails_clearly_when_key_missing (test_milestone2.TestMilestone2.test_real_provider_fails_clearly_when_key_missing) ... ok
+test_transient_503_retried_4_times_with_backoff_and_fallback_model (test_milestone2.TestMilestone2.test_transient_503_retried_4_times_with_backoff_and_fallback_model) ... ok
+test_transient_error_raises_clear_status_and_extract_returns_none (test_milestone2.TestMilestone2.test_transient_error_raises_clear_status_and_extract_returns_none) ... ok
+
+======================================================================
+ERROR: test_delete_always_wins_over_replace_regardless_of_order (test_milestone1.TestMilestone1.test_delete_always_wins_over_replace_regardless_of_order)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/pratyushgupta/projects/Harmony/tests/test_milestone1.py", line 993, in test_delete_always_wins_over_replace_regardless_of_order
+    fact_id = r1.added_ids[0]
+              ~~~~~~~~~~~~^^^
+IndexError: list index out of range
+
+======================================================================
+ERROR: test_delete_cap_aborts_and_leaves_unprocessed (test_milestone1.TestMilestone1.test_delete_cap_aborts_and_leaves_unprocessed)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/pratyushgupta/projects/Harmony/tests/test_milestone1.py", line 612, in test_delete_cap_aborts_and_leaves_unprocessed
+    CandidateAction(action="delete", target_id=r1.added_ids[0]),
+                                               ~~~~~~~~~~~~^^^
+IndexError: list index out of range
+
+======================================================================
+ERROR: test_delete_only_needs_id_check (test_milestone1.TestMilestone1.test_delete_only_needs_id_check)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/pratyushgupta/projects/Harmony/tests/test_milestone1.py", line 192, in test_delete_only_needs_id_check
+    fact_id = r1.added_ids[0]
+              ~~~~~~~~~~~~^^^
+IndexError: list index out of range
+
+======================================================================
+ERROR: test_replace_key_owned_by_different_row_and_db_error_rollback (test_milestone1.TestMilestone1.test_replace_key_owned_by_different_row_and_db_error_rollback)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/pratyushgupta/projects/Harmony/tests/test_milestone1.py", line 812, in test_replace_key_owned_by_different_row_and_db_error_rollback
+    row_x_id, row_y_id = r1.added_ids[0], r1.added_ids[1]
+                         ~~~~~~~~~~~~^^^
+IndexError: list index out of range
+
+======================================================================
+ERROR: test_rollback_clears_report_lists (test_milestone1.TestMilestone1.test_rollback_clears_report_lists)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/pratyushgupta/projects/Harmony/tests/test_milestone1.py", line 1036, in test_rollback_clears_report_lists
+    existing_id = r1.added_ids[0]
+                  ~~~~~~~~~~~~^^^
+IndexError: list index out of range
+
+======================================================================
+FAIL: test_cap_eviction_and_drop_new_when_only_protected_remain (test_milestone1.TestMilestone1.test_cap_eviction_and_drop_new_when_only_protected_remain)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/pratyushgupta/projects/Harmony/tests/test_milestone1.py", line 677, in test_cap_eviction_and_drop_new_when_only_protected_remain
+    self.assertEqual(len(res2.evicted_ids), 1)
+AssertionError: 0 != 1
+
+======================================================================
+FAIL: test_child_plurals_and_extended_terms_blocked (test_milestone1.TestMilestone1.test_child_plurals_and_extended_terms_blocked)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/pratyushgupta/projects/Harmony/tests/test_milestone1.py", line 786, in test_child_plurals_and_extended_terms_blocked
+    self.assertEqual(len(res.added_ids), 1)
+AssertionError: 0 != 1
+
+======================================================================
+FAIL: test_date_only_expires_at_end_of_day (test_milestone1.TestMilestone1.test_date_only_expires_at_end_of_day)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/pratyushgupta/projects/Harmony/tests/test_milestone1.py", line 1104, in test_date_only_expires_at_end_of_day
+    self.assertEqual(len(res.added_ids), 1)
+AssertionError: 0 != 1
+
+======================================================================
+FAIL: test_existing_fixed_vs_changeable_key_conflicts (test_milestone1.TestMilestone1.test_existing_fixed_vs_changeable_key_conflicts)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/pratyushgupta/projects/Harmony/tests/test_milestone1.py", line 545, in test_existing_fixed_vs_changeable_key_conflicts
+    self.assertEqual(len(res2.key_conflicts), 1)
+AssertionError: 0 != 1
+
+======================================================================
+FAIL: test_expired_explicit_fact_is_evictable_live_explicit_is_not (test_milestone1.TestMilestone1.test_expired_explicit_fact_is_evictable_live_explicit_is_not)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/pratyushgupta/projects/Harmony/tests/test_milestone1.py", line 942, in test_expired_explicit_fact_is_evictable_live_explicit_is_not
+    self.assertEqual(len(res2.evicted_ids), 1)
+AssertionError: 0 != 1
+
+======================================================================
+FAIL: test_intra_run_duplicates_and_key_clashes (test_milestone1.TestMilestone1.test_intra_run_duplicates_and_key_clashes)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/pratyushgupta/projects/Harmony/tests/test_milestone1.py", line 450, in test_intra_run_duplicates_and_key_clashes
+    self.assertEqual(len(res.added_ids), 3)
+AssertionError: 0 != 3
+
+======================================================================
+FAIL: test_parse_iso_all_shapes_utc_aware (test_milestone1.TestMilestone1.test_parse_iso_all_shapes_utc_aware)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/pratyushgupta/projects/Harmony/tests/test_milestone1.py", line 893, in test_parse_iso_all_shapes_utc_aware
+    self.assertEqual(len(res.added_ids), 1)
+AssertionError: 0 != 1
+
+======================================================================
+FAIL: test_same_day_date_only_expires_at_not_dropped (test_milestone1.TestMilestone1.test_same_day_date_only_expires_at_not_dropped)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/pratyushgupta/projects/Harmony/tests/test_milestone1.py", line 1128, in test_same_day_date_only_expires_at_not_dropped
+    self.assertEqual(len(res.added_ids), 1)
+AssertionError: 0 != 1
+
+======================================================================
+FAIL: test_secure_delete_and_forget_really_removes_fact (test_milestone1.TestMilestone1.test_secure_delete_and_forget_really_removes_fact)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/pratyushgupta/projects/Harmony/tests/test_milestone1.py", line 52, in test_secure_delete_and_forget_really_removes_fact
+    self.assertEqual(len(res.added_ids), 1)
+AssertionError: 0 != 1
+
+======================================================================
+FAIL: test_select_facts_hides_expired_and_logs_no_text (test_milestone1.TestMilestone1.test_select_facts_hides_expired_and_logs_no_text)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/pratyushgupta/projects/Harmony/tests/test_milestone1.py", line 709, in test_select_facts_hides_expired_and_logs_no_text
+    self.assertEqual(len(select_facts_for_prompt(self.store.get_all_facts("u1"), "2026-10-01T12:00:00+00:00")), 1)
+AssertionError: 0 != 1
+
+======================================================================
+FAIL: test_street_address_fiction_honesty_unknown_labels_and_past_expiry_dropped (test_milestone1.TestMilestone1.test_street_address_fiction_honesty_unknown_labels_and_past_expiry_dropped)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/pratyushgupta/projects/Harmony/tests/test_milestone1.py", line 377, in test_street_address_fiction_honesty_unknown_labels_and_past_expiry_dropped
+    self.assertEqual(len(res.added_ids), 1)
+AssertionError: 0 != 1
+
+======================================================================
+FAIL: test_subject_format_validation (test_milestone1.TestMilestone1.test_subject_format_validation)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/pratyushgupta/projects/Harmony/tests/test_milestone1.py", line 745, in test_subject_format_validation
+    self.assertEqual(len(res.added_ids), 1)
+AssertionError: 0 != 1
+
+======================================================================
+FAIL: test_trailing_punctuation_and_quotes_normalized (test_milestone1.TestMilestone1.test_trailing_punctuation_and_quotes_normalized)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/pratyushgupta/projects/Harmony/tests/test_milestone1.py", line 973, in test_trailing_punctuation_and_quotes_normalized
+    self.assertEqual(len(res.added_ids), 2)
+AssertionError: 0 != 2
+
+======================================================================
+FAIL: test_unique_key_index_and_created_at_uses_started_at (test_milestone1.TestMilestone1.test_unique_key_index_and_created_at_uses_started_at)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/pratyushgupta/projects/Harmony/tests/test_milestone1.py", line 90, in test_unique_key_index_and_created_at_uses_started_at
+    self.assertEqual(len(res.added_ids), 1)
+AssertionError: 0 != 1
+
+----------------------------------------------------------------------
+Ran 33 tests in 0.088s
+
+FAILED (failures=14, errors=5)

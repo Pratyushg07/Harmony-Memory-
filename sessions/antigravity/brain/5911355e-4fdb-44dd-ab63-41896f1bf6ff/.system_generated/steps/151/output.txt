@@ -1,0 +1,25 @@
+Command exited with code 0.
+
+Command output:
+extractor_failed error_type=TransientLLMError
+conv=c08 user=u2 aborted=invalid_extractor_output
+=== Extractor Output ===
+null (invalid or failed)
+
+=== Gate Report ===
+{
+  "conversation_id": "c08",
+  "user_id": "u2",
+  "added_ids": [],
+  "replaced_ids": [],
+  "deleted_ids": [],
+  "evicted_ids": [],
+  "dropped_invalid_count": 0,
+  "dropped_duplicate_count": 0,
+  "dropped_over_cap_count": 0,
+  "dropped_sensitive": "dropped 0",
+  "skipped_reason": null,
+  "aborted_reason": "invalid_extractor_output"
+}
+
+=== Stored Facts (0) ===

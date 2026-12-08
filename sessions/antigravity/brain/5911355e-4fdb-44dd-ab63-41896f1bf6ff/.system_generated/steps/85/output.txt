@@ -1,0 +1,7 @@
+Created At: 2026-12-07T22:12:53+05:30
+Completed At: 2026-12-07T22:12:59+05:30
+Command exited with code 0.
+
+Command output:
+[main 761f063] Milestone 1: normalize punctuation/quotes, delete-wins over replace, clear report on rollback, validate started_at, date-only end-of-day expiry
+ 3 files changed, 209 insertions(+), 5 deletions(-)

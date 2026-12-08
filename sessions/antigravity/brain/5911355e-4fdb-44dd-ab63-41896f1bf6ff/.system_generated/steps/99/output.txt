@@ -1,0 +1,8 @@
+Created At: 2026-12-07T22:21:16+05:30
+Completed At: 2026-12-07T22:21:18+05:30
+Command exited with code 0.
+
+Command output:
+True
+dict_keys(['include_thoughts', 'thinking_budget', 'thinking_level'])
+['temperature', 'response_mime_type', 'thinking_config']

@@ -1,0 +1,63 @@
+Created At: 2026-12-07T22:23:13+05:30
+Completed At: 2026-12-07T22:23:34+05:30
+Command exited with code 1.
+
+Command output:
+Traceback (most recent call last):
+  File "/Users/pratyushgupta/projects/Harmony/scripts/extract_one.py", line 110, in <module>
+    raise SystemExit(main())
+                     ^^^^^^
+  File "/Users/pratyushgupta/projects/Harmony/scripts/extract_one.py", line 62, in main
+    extraction = extract_conversation(
+                 ^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/pratyushgupta/projects/Harmony/harmony_memory/extractor.py", line 201, in extract_conversation
+    raw = llm.complete(system_prompt, prompt_to_send)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/pratyushgupta/projects/Harmony/harmony_memory/llm.py", line 100, in complete
+    return caller(system, user)
+           ^^^^^^^^^^^^^^^^^^^^
+  File "/Users/pratyushgupta/projects/Harmony/harmony_memory/llm.py", line 85, in _call_gemini
+    response = client.models.generate_content(
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/pratyushgupta/projects/Harmony/.venv/lib/python3.12/site-packages/google/genai/models.py", line 6183, in generate_content
+    response = self._generate_content_with_continuation(
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/pratyushgupta/projects/Harmony/.venv/lib/python3.12/site-packages/google/genai/models.py", line 6024, in _generate_content_with_continuation
+    response = self._generate_content(
+               ^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/pratyushgupta/projects/Harmony/.venv/lib/python3.12/site-packages/google/genai/models.py", line 4552, in _generate_content
+    response = self._api_client.request(
+               ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/pratyushgupta/projects/Harmony/.venv/lib/python3.12/site-packages/google/genai/_api_client.py", line 2386, in request
+    response = self._request(http_request, http_options, stream=False)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/pratyushgupta/projects/Harmony/.venv/lib/python3.12/site-packages/google/genai/_api_client.py", line 2162, in _request
+    return self._retry(self._request_once, http_request, stream)  # type: ignore[no-any-return]
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/pratyushgupta/projects/Harmony/.venv/lib/python3.12/site-packages/tenacity/__init__.py", line 470, in __call__
+    do = self.iter(retry_state=retry_state)
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/pratyushgupta/projects/Harmony/.venv/lib/python3.12/site-packages/tenacity/__init__.py", line 371, in iter
+    result = action(retry_state)
+             ^^^^^^^^^^^^^^^^^^^
+  File "/Users/pratyushgupta/projects/Harmony/.venv/lib/python3.12/site-packages/tenacity/__init__.py", line 413, in exc_check
+    raise retry_exc.reraise()
+          ^^^^^^^^^^^^^^^^^^^
+  File "/Users/pratyushgupta/projects/Harmony/.venv/lib/python3.12/site-packages/tenacity/__init__.py", line 184, in reraise
+    raise self.last_attempt.result()
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Library/Frameworks/Python.framework/Versions/3.12/lib/python3.12/concurrent/futures/_base.py", line 449, in result
+    return self.__get_result()
+           ^^^^^^^^^^^^^^^^^^^
+  File "/Library/Frameworks/Python.framework/Versions/3.12/lib/python3.12/concurrent/futures/_base.py", line 401, in __get_result
+    raise self._exception
+  File "/Users/pratyushgupta/projects/Harmony/.venv/lib/python3.12/site-packages/tenacity/__init__.py", line 473, in __call__
+    result = fn(*args, **kwargs)
+             ^^^^^^^^^^^^^^^^^^^
+  File "/Users/pratyushgupta/projects/Harmony/.venv/lib/python3.12/site-packages/google/genai/_api_client.py", line 2139, in _request_once
+    errors.APIError.raise_for_response(response)
+  File "/Users/pratyushgupta/projects/Harmony/.venv/lib/python3.12/site-packages/google/genai/errors.py", line 187, in raise_for_response
+    cls.raise_error(response.status_code, response_json, response)
+  File "/Users/pratyushgupta/projects/Harmony/.venv/lib/python3.12/site-packages/google/genai/errors.py", line 218, in raise_error
+    raise ServerError(status_code, response_json, response)
+google.genai.errors.ServerError: 503 UNAVAILABLE. {'error': {'code': 503, 'message': 'This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.', 'status': 'UNAVAILABLE'}}
