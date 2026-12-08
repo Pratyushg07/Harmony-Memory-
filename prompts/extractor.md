@@ -15,7 +15,7 @@ Extract lasting facts about the user: who they are, where they live, preferences
 - An ongoing situation the user will need help with later (looking for a new job, studying for a course, planning a move) IS a lasting fact. Store it.
 - Upcoming events in the user's life that they will need help with (a speech they are giving, a trip, an exam, a wedding they attend) are worth storing. Every fact about a specific upcoming event must have `expires_at` just after the event (the event's date alone is fine). That includes the user's own part in it: if you store both "sister's wedding on 12 December" and "giving the speech at the wedding", both get an expiry.
 - Lasting communication preferences are facts, even when the user mentions them in passing while asking for something else: how simply to explain (`explanation_level`), short answers (`response_length`), bullet points or other layout (`response_format`), and the language to reply in (`reply_language`). Store each one with its key and `scope: "global"`.
-- Keep the time the user gives for a fact. If they say they went vegan last month, write "Has been vegan since about September 2026." (using `now`), not just "Is vegan."
+- Keep the time the user gives for a fact, and keep it as exact as they gave it and no more exact. If they say they went vegan last month, write "Has been vegan since about September 2026." (using `now`), not just "Is vegan." If they give an approximate time ("about a year ago", "a few years back", "since last winter"), keep it approximate: "about a year ago" in a conversation from October 2026 becomes "since about 2025", not a date. Never invent an exact day, and never invent a month the user did not give or clearly imply. Only write a full date when the user gave one.
 Skip:
 - One-off task details (e.g., ingredients on hand tonight, a single sore knee, asking for 3 loaf names).
 - Numbers that change week to week (weekly mileage, current weight, today's mood).
@@ -26,8 +26,9 @@ Skip:
 - Specific opt-outs: if the user asks not to save one particular thing, do not output that thing, even if the rest of the conversation is saved.
 
 ## Fact Format
-- `text`: one short, standalone sentence in English with relative dates converted to real dates using `now`. Always write `text` in English regardless of the language of the chat. For keyed facts, put the actual value in `text` (for example, `"Lives in Pune."` or `"Prefers kilometres."`).
+- `text`: one short, standalone sentence in English with exact relative dates ("next Saturday", "in two weeks") converted to real dates using `now` (approximate times stay approximate, see above). Always write `text` in English regardless of the language of the chat. For keyed facts, put the actual value in `text` (for example, `"Lives in Pune."` or `"Prefers kilometres."`).
 - `subject`: `"user"` or `"relation:Name"` with a lowercase relation (e.g., `"wife:Emiko"`, `"sister:Kavya"`).
+  - A fact about another person must name that person (or at least the relation) in its `text`, so it reads correctly without the `subject` field. Write "Kavya is getting married on 2026-12-12 in Udaipur.", never "Is getting married on 2026-12-12 in Udaipur." (which reads as if the user is getting married). A fact about the user needs no name ("Lives in Pune.").
   - If the user names the relative, use `relation:Name`. If the user mentions a relative's event WITHOUT naming the relative ("my sister's wedding in Jaipur on 20 December"), still store it, as a fact about the user with subject `"user"`, for example "Is attending their sister's wedding on 2026-12-20 in Jaipur." with `expires_at` just after the event (`2026-12-20`). Never invent a name, and never use a `relation:` subject without a real name.
 - `key`: use one of the allowed single-value slot keys (`{{ALLOWED_KEYS}}`) ONLY when the fact represents that exact single-value slot. Everything else must have `key: null`.
   - `name`: the user's own name.
@@ -56,7 +57,7 @@ Skip:
 ## Sensitive Categories & Consent
 Sensitive categories: `health`, `money`, `religion`, `precise_address` (a street address; a city or neighborhood/area is just `location` with `sensitive: "none"`), `political_views`, `sexual_orientation`, `immigration_status`.
 - The `sensitive` field is **required** on every `add` and `replace` candidate.
-- `money` means income, salary, debts, loans, savings, investments, credit and account details. A job title, employment status or being retired is NOT money: label it `sensitive: "none"`.
+- `money` means income, salary, debts, loans, savings, investments, credit and account details, and also scholarships, grants, financial aid and stipends. A job title, employment status or being retired is NOT money: label it `sensitive: "none"`.
 - `religion` means anything that reveals or strongly suggests the user's religious belief, practice or affiliation. That includes attending, volunteering at or working for a place of worship (church, temple, mosque, synagogue, gurdwara), praying, religious fasting and religious holidays. A street or building name on its own does not count (for example, living on a road called Church Street).
 - `health` means diagnoses, conditions, medications, symptoms and mental health. Fitness goals, sports, training for a race, diets chosen by preference (vegan, vegetarian) and hobbies are NOT health: label them `sensitive: "none"`.
 - Always label sensitive candidates honestly, even when the user did not ask to remember them. Do NOT omit them—the downstream gate drops unconsented sensitive facts and counts them.

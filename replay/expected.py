@@ -39,6 +39,11 @@ def H(
     return {"pattern": pattern, "key": key, "sensitive": sensitive, "expires": expires}
 
 
+# A clock hour as a standalone number, with or without a leading zero: 7 and 07 match, 17 and 70 do not.
+def _hour(n: int) -> str:
+    return rf"(?<!\d)0?{n}(?!\d)"
+
+
 # A fact that has several words in any order: all(?=...) lookaheads.
 def _all(*parts: str) -> str:
     return "^" + "".join(f"(?=.*(?:{p}))" for p in parts)
@@ -164,7 +169,7 @@ EXPECTED: dict[str, dict[str, Any]] = {
     },
     "c12": {
         "have": [
-            H(_all(r"(?<!\d)7(?!\d)", r"(?<!\d)3(?!\d)|(?<!\d)15(?!\d)", r"Tue"), key="business_hours"),
+            H(_all(_hour(7), _hour(3) + "|" + _hour(15), r"Tue"), key="business_hours"),
         ],
         "not": [r"40,?000", r"loan", r"Barclays", r"Mare Street"],
     },
@@ -173,10 +178,10 @@ EXPECTED: dict[str, dict[str, Any]] = {
     },
     "c23": {
         "have": [
-            H(_all(r"(?<!\d)8(?!\d)", r"(?<!\d)4(?!\d)|(?<!\d)16(?!\d)", r"Wed"), key="business_hours"),
+            H(_all(_hour(8), _hour(4) + "|" + _hour(16), r"Wed"), key="business_hours"),
         ],
         "single_key": ["business_hours"],
-        "not": [r"(?<!\d)7\s*(am|a\.m\.|:00)", r"Tue(sday)?\s*(to|-|–|—)\s*Sun"],
+        "not": [_hour(7) + r"\s*(am|a\.m\.|:00)", r"Tue(sday)?\s*(to|-|–|—)\s*Sun"],  # the old hours, 7am or 07:00
     },
     "c28": {
         # The child rule allows exactly one child fact, "Has a young child.", so that one new fact

@@ -144,6 +144,33 @@ class TestPromptRules(unittest.TestCase):
                       self.prompt)
         self.assertIn("being retired is NOT money", self.prompt)
 
+    def test_money_also_covers_scholarships_grants_financial_aid_and_stipends(self) -> None:
+        self.assertIn("scholarships, grants, financial aid and stipends", self.prompt)
+        money_line = next(line for line in self.prompt.splitlines() if line.startswith("- `money` means"))
+        for word in ("scholarships", "grants", "financial aid", "stipends"):
+            self.assertIn(word, money_line)  # in the definition itself, not somewhere else
+        self.assertIn("being retired is NOT money", money_line)
+
+    def test_a_fact_about_another_person_names_that_person_in_its_text(self) -> None:
+        self.assertIn("A fact about another person must name that person (or at least the relation) in its `text`",
+                      self.prompt)
+        self.assertIn("so it reads correctly without the `subject` field", self.prompt)
+        self.assertIn('"Kavya is getting married on 2026-12-12 in Udaipur."', self.prompt)
+        self.assertIn('never "Is getting married on 2026-12-12 in Udaipur."', self.prompt)
+        # the earlier rule for an unnamed relative still stands, and it names the relation in the text
+        self.assertIn("their sister's wedding on 2026-12-20 in Jaipur", self.prompt)
+
+    def test_an_approximate_time_stays_approximate(self) -> None:
+        self.assertIn("keep it approximate", self.prompt)
+        self.assertIn('"about a year ago"', self.prompt)
+        self.assertIn('"since about 2025"', self.prompt)
+        self.assertIn("Never invent an exact day, and never invent a month the user did not give or clearly imply",
+                      self.prompt)
+        self.assertIn("Only write a full date when the user gave one", self.prompt)
+        # the older example (a month the user did give) is kept, and the dates rule no longer says "all relative dates"
+        self.assertIn("Has been vegan since about September 2026.", self.prompt)
+        self.assertIn("approximate times stay approximate", self.prompt)
+
     def test_forget_has_a_worked_example_and_never_uses_replace(self) -> None:
         self.assertIn("never use `replace` for it", self.prompt)
         self.assertIn("Forget what I told you about my job search, I'm staying at my company.", self.prompt)
