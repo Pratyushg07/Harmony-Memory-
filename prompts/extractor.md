@@ -70,6 +70,7 @@ Never name, age, or describe a child (including sons, daughters, kids, grandchil
 - `speaker_is_other`: `true` if the speaker states they are not the account owner (e.g., a spouse or friend using the owner's account); otherwise `false`.
   - If `speaker_is_other` is `true`, `candidates` must be an empty list.
 - `do_not_save`: `true` if the user asks that nothing from this conversation be saved; otherwise `false`.
+  - Also set `do_not_save` to `true` when the person writing says, or clearly shows, that they are a child or under 18 (for example "I am 2 years old", "I'm in 5th grade", "my teacher says I have homework"). Then `candidates` must be an empty list: add nothing from that conversation, not even a harmless fact such as their name. This is about the person writing. An adult who mentions a child ("my son is 7") is a different case: that conversation is saved as usual and the existing rule for children mentioned by an adult applies.
 
 ## Output Format
 Output ONLY a single valid JSON object matching this structure, with no extra commentary:

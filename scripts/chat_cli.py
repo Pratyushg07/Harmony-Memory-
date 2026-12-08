@@ -74,7 +74,9 @@ def _result_line(result: lifecycle.ExtractionResult) -> str:
             + " Run `python -m harmony_memory.sweep` to retry them in order."
         ).replace("  ", " ")
     if result.status == lifecycle.STATUS_SKIPPED:
-        return "Nothing saved: this chat was flagged as someone other than the account owner."
+        if result.reason == "other_speaker":
+            return "Nothing saved: this chat was flagged as someone other than the account owner."
+        return "Nothing saved from this chat (it was marked do-not-save)."
     if result.status == lifecycle.STATUS_FAILED:
         return (
             explain(result.reason or "", result.cause)

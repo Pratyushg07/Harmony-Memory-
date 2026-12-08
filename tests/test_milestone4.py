@@ -1352,5 +1352,78 @@ class TestEndPrintsDroppedCounts(Base):
         self.assertIn("Dropped: invalid 0, duplicate 0, over cap 0, forget overlap 1, sensitive 0.", out)
 
 
+class TestChildSpeaker(Base):
+    CHILD_EXTRACTION = extraction(
+        candidate("Is named Tia.", ["name"], key="name", scope="global"),
+        candidate("Likes dinosaurs.", ["hobby"]),
+        do_not_save=True,
+    )
+
+    def test_a_conversation_the_extractor_flags_as_a_child_stores_nothing_and_is_skipped(self) -> None:
+        self.add_fact("fact_1", "u1", "Likes tea.")
+        seen: list[str] = []
+
+        def responder(system, user):  # the fake provider, used through llm.complete
+            if "memory extraction component" in system:
+                seen.append(user)
+                return self.CHILD_EXTRACTION
+            return reply("Hi Tia! Dinosaurs are great.")
+
+        llm.set_fake_responder(responder)
+        with patch.dict("os.environ", {"HARMONY_LLM_PROVIDER": "fake"}):
+            cid = lifecycle.start_conversation(self.db, "u1", now_fn=self.clock)
+            chat_turn(self.db, "u1", cid, "I am 2 years old and I like dinosaurs", now_fn=self.clock)
+            result = lifecycle.end_conversation(self.db, cid, now_fn=self.clock)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual((result.status, result.reason, result.added, result.replaced), ("skipped", "do_not_save", 0, 0))
+        self.assertEqual(self.texts(), ["Likes tea."])  # nothing added, not even the name
+        row = self.conv(cid)
+        self.assertTrue(row["processed"])
+        self.assertEqual(self.count_messages(cid), 0)
+
+    def test_even_deletes_and_replaces_are_ignored_in_a_flagged_conversation(self) -> None:
+        self.add_fact("fact_1", "u1", "Likes tea.")
+        cid = self.start()
+        self.turn(cid, "I'm in 5th grade", Model([reply("Hello!")]))
+        both = extraction(
+            candidate("", action="delete", target_id="fact_1"),
+            candidate("Likes milk.", ["drinks"], action="replace", target_id="fact_1"),
+            do_not_save=True,
+        )
+        self.assertEqual(self.end(cid, Model(extract=both)).status, "skipped")
+        self.assertEqual(self.texts(), ["Likes tea."])
+
+    def test_the_sweep_counts_it_as_skipped(self) -> None:
+        cid = self.start()
+        self.turn(cid, "my teacher says hello", Model([reply("Hi!")]))
+        self.clock.advance(minutes=40)
+        report = sweep_mod.sweep(self.db, complete=Model(extract=self.CHILD_EXTRACTION), now_fn=self.clock)
+        self.assertEqual((report.skipped, report.processed, report.failed), (1, 0, []))
+        self.assertEqual(self.texts(), [])
+
+    def test_the_terminal_says_nothing_was_saved(self) -> None:
+        model = Model([reply("Hi!")], extract=self.CHILD_EXTRACTION)
+        code, out = TestChatCli.run_cli(self, ["I am 2 years old", "/end", "/quit"], model)
+        self.assertIn("Nothing saved from this chat (it was marked do-not-save).", out)
+        self.assertEqual(self.texts(), [])
+
+    def test_an_adult_mentioning_a_child_is_saved_as_usual(self) -> None:
+        cid = self.start()
+        self.turn(cid, "my son is 7", Model([reply("Nice.")]))
+        result = self.end(cid, Model(extract=extraction(candidate("Has a young child.", ["family"]))))
+        self.assertEqual((result.status, result.added), ("processed", 1))
+        self.assertEqual(self.texts(), ["Has a young child."])
+
+    def test_both_prompts_carry_the_rule_in_the_right_direction(self) -> None:
+        extractor = (ROOT / "prompts" / "extractor.md").read_text(encoding="utf-8")
+        for phrase in ("child or under 18", "I am 2 years old", "5th grade", "my teacher says",
+                       "not even a harmless fact such as their name", "my son is 7"):
+            self.assertIn(phrase, extractor)
+        assistant = (ROOT / "prompts" / "assistant.md").read_text(encoding="utf-8")
+        for phrase in ("## If the person is a child", "age-appropriate", "Do not offer to remember anything",
+                       "A parent or other adult talking about their child is a normal conversation"):
+            self.assertIn(phrase, assistant)
+
+
 if __name__ == "__main__":
     unittest.main()

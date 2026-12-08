@@ -31,7 +31,7 @@ CLAIM_STALE_SECONDS = 600.0
 DEFAULT_MAX_ATTEMPTS = 5
 
 STATUS_PROCESSED = "processed"
-STATUS_SKIPPED = "skipped"  # flagged as another speaker: nothing was learned, on purpose
+STATUS_SKIPPED = "skipped"  # another speaker, or do_not_save (asked, or a child): nothing learned, on purpose
 STATUS_FAILED = "failed"
 STATUS_ALREADY = "already_processed"
 STATUS_BUSY = "busy"  # another caller is extracting it right now
@@ -206,6 +206,7 @@ def _extract_claimed(
         failure_reason=failure_reason,
         forgotten_topics=row["forgotten_topics"],
     )
+    skipped = skipped or report.skipped_reason  # the extractor can skip too: do_not_save, a child, another speaker
     if store.is_conversation_processed(cid):
         store.finish_conversation(cid)
         logger.info(
