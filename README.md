@@ -6,7 +6,7 @@ A memory layer for a chat assistant, in Python and SQLite. It learns what is wor
 
 ```
 pip install -r requirements.txt
-python -m unittest discover -s tests -t .       # 373 tests, fake provider, no network (python -m pytest works too)
+python -m pytest                                # 373 tests: no API key, no .env and no network needed
 cp .env.example .env                            # add a key, see "Models and providers"
 python scripts/chat_cli.py --user u1            # chat in the terminal; /end learns now, /facts lists, /quit
 python -m harmony_memory.server --port 8000     # chat and Settings > Memory in a browser: http://127.0.0.1:8000
@@ -14,7 +14,8 @@ python -m harmony_memory.server --port 8000     # chat and Settings > Memory in 
 
 - Results of the 30 sample conversations: [Results](#results) and [report_final.md](report_final.md).
 - Screenshots: [How to read the examples](#how-to-read-the-examples) and [examples/](examples/).
-- Design decisions and reasons: [docs/design-decisions.pdf](docs/design-decisions.pdf).
+- Design decisions and reasons: [docs/design-decisions.pdf](docs/design-decisions.pdf). The PDF was exported before the final replay and the prompt edits; this README has the final numbers.
+- How the code was built, with the coding-agent sessions: [sessions/README.md](sessions/README.md).
 
 The design was worked out in a Claude chat before any code was written. All conversations and facts in this repository are made-up sample data.
 
@@ -37,7 +38,7 @@ To reproduce the results, set `HARMONY_LLM_PROVIDER=groq`, `HARMONY_MODEL=openai
 
 **Data.** Free-tier providers may use the inputs they receive, so all development runs used made-up data only. A real deployment should use a paid tier with no-training terms.
 
-**How this was built.** The code was written with coding agents (Claude Code and Antigravity). The full sessions are in [sessions/](sessions/), and the design reasoning is in [docs/design-decisions.pdf](docs/design-decisions.pdf). <!-- TODO (author): exact model names of the coding agents, and total hours spent -->
+**How this was built.** The code was written with coding agents (Claude Code and Antigravity). What is in [sessions/](sessions/) and how it was made is described in [sessions/README.md](sessions/README.md), and the design reasoning is in [docs/design-decisions.pdf](docs/design-decisions.pdf). <!-- TODO (author): exact model names of the coding agents, and total hours spent -->
 
 ## Run it
 
@@ -75,10 +76,12 @@ Open http://127.0.0.1:8000. It listens on 127.0.0.1 by default (`--host` changes
 **Tests.**
 
 ```
-python -m unittest discover -s tests -t .
+python -m pytest
 ```
 
-The tests use the fake provider and make no network calls. `python -m pytest` also runs them. One browser test needs Playwright and is skipped if it is not installed.
+`tests/conftest.py` sets up every test the same way: it removes all `HARMONY_*` variables, uses the fake provider, sets dummy keys (`test-key`), keeps the code from reading a real `.env`, and refuses any network connection except to this computer. So the tests pass on a fresh clone with no keys and make no real model or network calls. One browser test needs Playwright and is skipped if it is not installed.
+
+The tests are `unittest`-based, but `python -m unittest discover -s tests -t .` does not use `conftest.py`. With it, set the provider yourself: `HARMONY_LLM_PROVIDER=fake python -m unittest discover -s tests -t .`.
 
 ## The four requirements and where they live
 
@@ -160,7 +163,7 @@ Model: `groq:openai/gpt-oss-120b`.
 2. The output varies between runs, even at temperature 0, so some conversations flip. Earlier full runs scored 24/30 ([report.md](report.md): 24 passed, 6 failed) and 23/30 ([report_run1.md](report_run1.md): 23 passed, 5 failed, 2 not run because of rate limits).
 3. The hour checks for c12 and c23 were corrected after the run (they now accept a leading zero), and the report was regenerated from saved answers with no new model calls.
 4. The extractor prompt was edited after this replay, so the table describes the previous prompt version.
-5. **Rechecked by hand with the edited prompt** (one conversation at a time, no history, `scripts/extract_one.py --show`): c27, c07 and c12 pass; c23 and c10 fail, as above. The other 25 conversations were not rerun with the edited prompt. <!-- TODO (author): replace with your own wording of this line if you want it different -->
+5. **Rechecked by hand with the edited prompt** (single runs, one conversation at a time, no history, `scripts/extract_one.py --show`): c27, c07, c12 and c23 behaved as intended (c23 is still listed as failing above, because its check wants Wednesday named); c10 still omits the intermediate-level fact. The other 25 conversations were not rerun with the edited prompt.
 
 ## How to read the examples
 
@@ -231,12 +234,12 @@ The Memory page lists exactly what is stored for that user, nothing more. Nothin
 ```
 harmony_memory/   schema, store, gate, extractor, llm (providers), chat, lifecycle, sweep, server, static page
 prompts/          extractor.md, assistant.md
-scripts/          replay.py, extract_one.py, chat_cli.py, compare_reports.py
+scripts/          replay.py, extract_one.py, chat_cli.py, compare_reports.py, export_antigravity.py
 replay/           expected results used by the replay checks
 tests/            the test suite
 docs/             design decisions (PDF)
 examples/         screenshots
-sessions/         the complete coding-agent sessions, with only API keys removed
+sessions/         the coding-agent sessions and a README saying what is in them (the only change: API keys replaced with X)
 conversations.jsonl   the 30 sample conversations
 report_final.md   the final replay report (report.md and report_run1.md are earlier runs)
 CLAUDE.md         the brief given to the coding agent

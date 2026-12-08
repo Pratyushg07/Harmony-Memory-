@@ -18,6 +18,7 @@ Only B and D call an LLM. The read path has no LLM and no embeddings: show all a
 - expires_at only for time-bound facts; a date-only value means the end of that day. Cap 50 facts per user; evict expired first, then the oldest non-explicit topical fact.
 - The gate checks labels and simple patterns only; semantic judgements belong to the extractor prompt.
 - One LLM function, llm.complete(). Gemini via GEMINI_API_KEY and HARMONY_MODEL from .env. NEVER open, print or log .env or the key.
+- Providers (HARMONY_LLM_PROVIDER for the main one, HARMONY_FALLBACK_PROVIDER for the fallback): gemini, groq, openai_compat, fake. openai_compat is any OpenAI-compatible server through the openai library: HARMONY_OPENAI_BASE_URL, HARMONY_OPENAI_API_KEY (environment first, then .env) and the model in HARMONY_MODEL (main) or HARMONY_FALLBACK_MODEL (fallback); it has no default model. Same timeout, pacing, retries and error categories as the others. Never log or print the key or the base URL (it may carry credentials).
 
 ## Working rules
 - Commit after each milestone. Never squash or rewrite git history.
