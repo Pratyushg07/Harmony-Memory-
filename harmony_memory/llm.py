@@ -22,6 +22,7 @@ from .config import (
     ABORT_MISSING_KEY,
     ABORT_PROVIDER_UNAVAILABLE,
     ABORT_RATE_LIMITED,
+    ABORT_REQUEST_REJECTED,
     ABORT_TIMEOUT,
 )
 from .problems import MISSING_KEY_MESSAGE
@@ -104,6 +105,17 @@ class KeyRejectedError(RuntimeError):
         super().__init__(f"API key rejected by {provider} (HTTP {status})")
 
 
+def _clean_error_type(value: object) -> str:
+    """A provider's short error code or type (invalid_request_error, INVALID_ARGUMENT) reduced to
+    letters, digits and _.- : never any of the provider's message text."""
+    return re.sub(r"[^A-Za-z0-9_.-]", "", value)[:60] if isinstance(value, str) else ""
+
+
+def _rejected_cause(provider: str, status: int, error_type: str = "") -> str:
+    where = f"{provider}: " if provider else ""
+    return f"{where}HTTP {status}" + (f" ({error_type})" if error_type else "")
+
+
 class TransientLLMError(RuntimeError):
     """Raised when the provider keeps failing with a transient error (timeout/429/500/503/504).
 
@@ -156,11 +168,13 @@ class ProviderHTTPError(RuntimeError):
         code: int,
         retry_after: Optional[float] = None,
         rate_info: Optional[RateLimitInfo] = None,
+        error_type: str = "",
     ) -> None:
         super().__init__(message)
         self.code = code
         self.retry_after = retry_after
         self.rate_info = rate_info
+        self.error_type = error_type
 
 
 def set_fake_responder(fn: Optional[Callable[[str, str], str]]) -> None:
@@ -261,6 +275,29 @@ def _http_status(exc: BaseException) -> Optional[int]:
         if isinstance(val, int) and not isinstance(val, bool) and 100 <= val <= 599:
             return val
     return None
+
+
+def _error_type_of(exc: BaseException) -> str:
+    """The provider's short error code or type from an exception, cleaned. For Groq and the
+    OpenAI-compatible provider that is error.type; for Gemini the status word (INVALID_ARGUMENT).
+    Never the provider's message."""
+    cleaned = _clean_error_type(getattr(exc, "error_type", None))
+    if cleaned:
+        return cleaned
+    status = getattr(exc, "status", None)  # Gemini: a single word such as INVALID_ARGUMENT
+    if isinstance(status, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,59}", status):
+        return status
+    return ""
+
+
+def _is_rejected_status(status: Optional[int]) -> bool:
+    """A 4xx that is not a key problem (401, 403) and not a rate limit (429)."""
+    return (
+        status is not None
+        and 400 <= status < 500
+        and status not in _KEY_REJECTED_STATUS_CODES
+        and status != 429
+    )
 
 
 def _extract_transient_status(exc: Exception) -> Optional[str]:
@@ -567,7 +604,9 @@ def _groq_error(exc: urllib.error.HTTPError) -> ProviderHTTPError:
     if retry_after is None:
         retry_after = rate_info.delay  # only numbers are kept; the message text is dropped
     label = f"Groq API error {exc.code}" + (f" ({err_type})" if err_type else "")
-    return ProviderHTTPError(label, code=exc.code, retry_after=retry_after, rate_info=rate_info)
+    return ProviderHTTPError(
+        label, code=exc.code, retry_after=retry_after, rate_info=rate_info, error_type=err_type
+    )
 
 
 def _call_groq(
@@ -655,7 +694,9 @@ def _openai_error(exc: BaseException) -> ProviderHTTPError:
 
     code = _http_status(exc) or 500
     label = f"OpenAI-compatible API error {code}" + (f" ({err_type})" if err_type else "")
-    return ProviderHTTPError(label, code=code, retry_after=retry_after, rate_info=rate_info)
+    return ProviderHTTPError(
+        label, code=code, retry_after=retry_after, rate_info=rate_info, error_type=err_type
+    )
 
 
 def _call_openai_compat(
@@ -945,6 +986,9 @@ def classify_failure(exc: BaseException) -> tuple[str, str]:
         return ABORT_KEY_REJECTED, exc.cause
     if isinstance(exc, TransientLLMError):
         return exc.category or ABORT_PROVIDER_UNAVAILABLE, exc.cause
+    http_status = _http_status(exc) if isinstance(exc, Exception) else None
+    if _is_rejected_status(http_status):  # a 4xx: complete() raises it unchanged, at once, no retry
+        return ABORT_REQUEST_REJECTED, _rejected_cause("", http_status, _error_type_of(exc))  # type: ignore[arg-type]
     status = _extract_transient_status(exc) if isinstance(exc, Exception) else None
     if status == "429" or status == "RESOURCE_EXHAUSTED":
         return ABORT_RATE_LIMITED, status

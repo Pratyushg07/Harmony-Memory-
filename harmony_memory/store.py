@@ -210,6 +210,19 @@ class FactStore:
             )
         return True
 
+    def discard_last_user_message(self, conversation_id: str, user_id: str) -> bool:
+        """Take back the newest message if it is a user message with no answer after it: used when
+        a turn failed, so that sending the same text again does not store it twice. The conversation
+        must be this user's. True if a message was removed."""
+        with self.conn:
+            cur = self.conn.execute(
+                "DELETE FROM messages WHERE conversation_id = ? AND role = 'user' AND seq = "
+                "(SELECT MAX(seq) FROM messages WHERE conversation_id = ?) "
+                "AND EXISTS (SELECT 1 FROM conversations WHERE conversation_id = ? AND user_id = ?)",
+                (conversation_id, conversation_id, conversation_id, user_id),
+            )
+        return cur.rowcount == 1
+
     def get_messages(self, conversation_id: str) -> list[dict[str, str]]:
         rows = self.conn.execute(
             "SELECT role, content FROM messages WHERE conversation_id = ? ORDER BY seq ASC",
@@ -293,6 +306,21 @@ class FactStore:
                 "last_failure = NULL WHERE conversation_id = ?",
                 (conversation_id,),
             )
+
+    def earlier_failed_conversations(self, conversation_id: str, max_attempts: int) -> list[str]:
+        """Ids of this user's conversations that started before this one, are not processed, and
+        have failed an extraction (and not yet failed max_attempts times: one that has is given up
+        and no longer holds anything back). Oldest first. Only extraction order depends on them:
+        nothing about chatting does."""
+        rows = self.conn.execute(
+            "SELECT o.conversation_id FROM conversations o JOIN conversations c "
+            "ON c.conversation_id = ? AND o.user_id = c.user_id "
+            "WHERE o.processed = 0 AND o.last_failure IS NOT NULL AND o.attempts < ? "
+            "AND (o.started_at < c.started_at OR (o.started_at = c.started_at AND o.conversation_id < c.conversation_id)) "
+            "ORDER BY o.started_at, o.conversation_id",
+            (conversation_id, max_attempts),
+        ).fetchall()
+        return [r["conversation_id"] for r in rows]
 
     def list_unprocessed(self, user_id: Optional[str] = None) -> list[dict[str, object]]:
         """Conversations whose extraction has not succeeded yet, oldest first (no messages)."""

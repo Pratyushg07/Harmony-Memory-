@@ -94,6 +94,9 @@ class Base(unittest.TestCase):
         dotenv = patch.object(llm, "_load_dotenv_if_needed", return_value=None)
         dotenv.start()
         self.addCleanup(dotenv.stop)
+        pause = patch.object(chat, "_sleep", lambda seconds: None)  # the retry after a refused request
+        pause.start()
+        self.addCleanup(pause.stop)
         for var in ("HARMONY_IDLE_MINUTES", "HARMONY_MAX_EXTRACT_ATTEMPTS"):
             patcher = patch.dict("os.environ", {var: ""})
             patcher.start()
@@ -419,15 +422,14 @@ class TestChatTurn(Base):
         cid = self.start()
         self.assertEqual(self.turn(cid, "hi", Model(["Just text."])).reply, "Just text.")
 
-    def test_a_model_failure_gives_a_category_and_keeps_the_user_message(self) -> None:
+    def test_a_model_failure_gives_a_category_and_takes_the_user_message_back(self) -> None:
         cid = self.start()
         failure = llm.TransientLLMError("429", category="rate_limited", cause="429 (x)")
         with self.assertRaises(ChatError) as ctx:
             self.turn(cid, "hello there", Model([failure]))
         self.assertEqual(ctx.exception.category, "rate_limited")
         self.assertIn("rate-limited", ctx.exception.explanation)
-        with FactStore(self.db) as store:
-            self.assertEqual(store.get_messages(cid), [{"role": "user", "content": "hello there"}])
+        self.assertEqual(self.count_messages(cid), 0)  # sending it again must not store it twice
         with self.assertRaises(ChatError) as ctx:
             self.turn(cid, "x", Model([llm.MissingKeyError("no key")]))
         self.assertEqual(ctx.exception.category, "missing_key")
@@ -624,9 +626,9 @@ class TestFailedExtraction(Base):
             "provider_unavailable": llm.TransientLLMError("u", category="provider_unavailable", cause="503"),
             "invalid_output": "this is not json",
         }
-        for category, behaviour in cases.items():
+        for n, (category, behaviour) in enumerate(cases.items()):
             with self.subTest(category=category):
-                cid = self.open_chat()
+                cid = self.open_chat(f"user{n}")  # a failed chat holds back only the same user's later ones
                 result = self.end(cid, Model(extract=behaviour))
                 self.assertEqual((result.status, result.reason), ("failed", category))
                 self.assertEqual(self.count_messages(cid), 2)
@@ -1021,6 +1023,333 @@ class TestChatCli(Base):
         self.assertIn("EXPIRED 2026-12-01", text)  # /facts shows stored facts, expired ones labelled
         self.assertIn("Commands:", text)
         self.assertEqual(code, 0)  # end of input = /quit
+
+
+# ===========================================================================================
+# extraction order: a failed chat never stops anyone chatting
+# ===========================================================================================
+
+
+class TestFailedChatNeverBlocksChatting(Base):
+    def failed_chat(self, user="u1", text="I like SENTINEL-TEA"):
+        cid = self.start(user)
+        self.turn(cid, text, Model([reply("Nice.")]), user=user)
+        result = self.end(cid, Model(extract=llm.TransientLLMError("t", category="timeout", cause="timeout")))
+        self.assertEqual(result.status, "failed")
+        return cid
+
+    def test_a_failed_extraction_does_not_stop_a_new_chat(self) -> None:
+        first = self.failed_chat()
+        second = self.start()
+        self.assertEqual(self.turn(second, "hello again", Model([reply("Hi!")])).reply, "Hi!")
+        self.assertEqual(self.turn(second, "and again", Model([reply("Hi!!")])).reply, "Hi!!")
+        self.assertEqual(self.count_messages(second), 4)
+        self.assertEqual(self.count_messages(first), 2)  # the failed one still waits, untouched
+
+    def test_the_chat_path_never_looks_at_other_conversations_extraction_state(self) -> None:
+        self.failed_chat()
+        cid = self.start()
+        with patch.object(FactStore, "earlier_failed_conversations", side_effect=AssertionError("not for chatting")):
+            self.assertEqual(self.turn(cid, "hello", Model([reply("Hi")])).reply, "Hi")
+            read_path(self.db, "u1", self.clock(), conversation_id=cid)
+
+    def test_a_later_chat_is_extracted_only_after_the_earlier_failed_one(self) -> None:
+        first = self.failed_chat()
+        self.clock.advance(minutes=5)
+        second = self.start()
+        self.turn(second, "I live in SENTINEL-PUNE", Model([reply("Ok.")]))
+        provider_down = Model(extract=llm.TransientLLMError("t", category="timeout", cause="timeout"))
+        result = self.end(second, provider_down)  # /end while the provider still fails
+        self.assertEqual((result.status, result.reason), ("waiting", "timeout"))
+        self.assertEqual(provider_down.kinds(), ["extract"])  # only the earlier chat was tried
+        self.assertEqual(self.count_messages(second), 2)  # kept, nothing lost
+        self.assertEqual(self.conv(first)["attempts"], 2)
+        self.assertFalse(self.conv(second)["processed"])
+        self.assertEqual(self.conv(second)["attempts"], 0)
+
+        order: list[str] = []
+
+        def record(system, user):
+            order.append("TEA" if "SENTINEL-TEA" in user else "PUNE")
+            return EMPTY_EXTRACTION
+
+        provider_back = Model(extract=record)
+        done = self.end(second, provider_back)
+        self.assertEqual(done.status, "processed")
+        self.assertEqual(order, ["TEA", "PUNE"])  # oldest first
+        self.assertTrue(self.conv(first)["processed"] and self.conv(second)["processed"])
+        self.assertEqual((self.count_messages(first), self.count_messages(second)), (0, 0))
+
+    def test_process_conversation_alone_makes_no_model_call_while_an_earlier_one_has_failed(self) -> None:
+        self.failed_chat()
+        self.clock.advance(minutes=5)
+        second = self.start()
+        self.turn(second, "hi", Model([reply("Hi")]))
+        self.end(second, Model(), extract=False)
+        model = Model()
+        result = lifecycle.process_conversation(self.db, second, complete=model, now_fn=self.clock)
+        self.assertEqual((result.status, result.reason), ("waiting", "earlier_failed"))
+        self.assertEqual(model.calls, [])
+
+    def test_an_abandoned_earlier_chat_no_longer_holds_the_later_one_back(self) -> None:
+        first = self.failed_chat()  # one failed attempt
+        self.clock.advance(minutes=5)
+        second = self.start()
+        self.turn(second, "I like jazz", Model([reply("Ok.")]))
+        with patch.dict("os.environ", {"HARMONY_MAX_EXTRACT_ATTEMPTS": "1"}):
+            model = Model(extract=extraction(candidate("Likes jazz.", ["music"])))
+            result = self.end(second, model)
+        self.assertEqual(result.status, "processed")
+        self.assertEqual(self.texts(), ["Likes jazz."])
+        self.assertEqual(model.kinds().count("extract"), 1)  # the given-up chat was not tried again
+        self.assertFalse(self.conv(first)["processed"])
+        self.assertEqual(self.count_messages(first), 2)  # and it is kept, for a person to look at
+
+    def test_another_users_failure_holds_nobody_back(self) -> None:
+        self.failed_chat("u1")
+        other = self.start("u2")
+        self.turn(other, "I like jazz", Model([reply("Ok.")]), user="u2")
+        result = self.end(other, Model(extract=extraction(candidate("Likes jazz.", ["music"]))))
+        self.assertEqual(result.status, "processed")
+
+    def test_the_sweep_retries_the_earlier_one_first_and_counts_the_rest_as_waiting(self) -> None:
+        first = self.failed_chat()
+        self.clock.advance(minutes=5)
+        second = self.start()
+        self.turn(second, "hi", Model([reply("Hi")]))
+        self.clock.advance(minutes=40)
+        failing = Model(extract=llm.TransientLLMError("t", category="timeout", cause="timeout"))
+        report = sweep_mod.sweep(self.db, complete=failing, now_fn=self.clock)
+        self.assertEqual(([r.conversation_id for r in report.results], report.waiting), ([first], 1))
+        ok = sweep_mod.sweep(self.db, complete=Model(extract=EMPTY_EXTRACTION), now_fn=self.clock)
+        self.assertEqual([r.conversation_id for r in ok.results], [first, second])
+        self.assertEqual(ok.processed, 2)
+
+    def test_the_terminal_chat_keeps_working_and_explains_the_wait(self) -> None:
+        self.failed_chat()
+        self.clock.advance(minutes=1)
+        failing = llm.TransientLLMError("t", category="timeout", cause="timeout")
+        model = Model([reply("Hello there")], extract=failing)
+        code, out = TestChatCli.run_cli(self, ["hi", "/end", "/quit"], model)
+        text = "\n".join(out)
+        self.assertEqual(code, 0)
+        self.assertIn("Hello there", out)  # the chat worked although an earlier one had failed
+        self.assertIn("extracted after an earlier chat", text)
+        self.assertIn("python -m harmony_memory.sweep", text)
+        self.assertIn("New chat started.", text)
+
+
+# ===========================================================================================
+# a request the provider refuses (a 400)
+# ===========================================================================================
+
+
+def http_error(code=400, error_type="invalid_request_error", message="Groq API error 400 SENTINEL-PROVIDER-TEXT"):
+    return llm.ProviderHTTPError(message, code=code, error_type=error_type)
+
+
+class _GeminiLike(Exception):
+    def __init__(self, code, status, message="SENTINEL-GEMINI-TEXT"):
+        super().__init__(message)
+        self.code, self.status = code, status
+
+
+class TestProviderRejectedRequest(Base):
+    def test_a_4xx_other_than_401_403_429_has_its_own_category_with_the_status_in_the_cause(self) -> None:
+        for code in (400, 404, 413, 422):
+            category, cause = llm.classify_failure(http_error(code))
+            self.assertEqual((category, cause), ("provider_rejected_request", f"HTTP {code} (invalid_request_error)"))
+        self.assertEqual(llm.classify_failure(http_error(400, error_type=""))[1], "HTTP 400")
+        self.assertEqual(llm.classify_failure(_GeminiLike(400, "INVALID_ARGUMENT"))[1], "HTTP 400 (INVALID_ARGUMENT)")
+        # a status that is not one plain word is not trusted: it could carry text
+        self.assertEqual(llm.classify_failure(_GeminiLike(400, "bad: SENTINEL secret words"))[1], "HTTP 400")
+        # the others keep their categories
+        self.assertEqual(llm.classify_failure(http_error(429))[0], "rate_limited")
+        self.assertEqual(llm.classify_failure(http_error(503))[0], "provider_unavailable")
+        self.assertEqual(llm.classify_failure(llm.KeyRejectedError("groq", 401))[0], "key_rejected")
+
+    def test_the_text_says_the_provider_refused_and_that_trying_again_usually_works(self) -> None:
+        text = ChatError("provider_rejected_request", "HTTP 400 (invalid_request_error)").explanation
+        self.assertIn("refused the request", text)
+        self.assertIn("try again", text)
+        self.assertIn("HTTP 400 (invalid_request_error)", text)
+        self.assertNotIn("rate-limited", text)
+        self.assertNotIn("busy", text)
+
+    def test_complete_raises_a_4xx_at_once_without_retrying_and_it_classifies_as_rejected(self) -> None:
+        calls = []
+
+        def refuse(system, user):
+            calls.append(1)
+            raise http_error(400)
+
+        llm.set_fake_responder(refuse)
+        with self.assertRaises(llm.ProviderHTTPError) as ctx:
+            llm.complete("s", "u")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(llm.classify_failure(ctx.exception)[0], "provider_rejected_request")
+
+    def test_a_refused_turn_is_retried_once_and_the_person_sees_no_error(self) -> None:
+        cid = self.start()
+        model = Model([http_error(400), reply("Here you go.")])
+        with self.assertLogs("harmony_memory.chat", level="INFO") as logs:
+            result = self.turn(cid, "hello", model)
+        self.assertEqual((result.reply, result.model_calls, len(model.calls)), ("Here you go.", 1, 2))
+        with FactStore(self.db) as store:
+            self.assertEqual([m["role"] for m in store.get_messages(cid)], ["user", "assistant"])
+        self.assertIn("chat_retry category=provider_rejected_request", "\n".join(logs.output))
+
+    def test_a_turn_refused_twice_shows_the_error_and_leaves_no_message_behind(self) -> None:
+        cid = self.start()
+        model = Model([http_error(400), http_error(400)])
+        with self.assertRaises(ChatError) as ctx:
+            self.turn(cid, "hello", model)
+        self.assertEqual(len(model.calls), 2)  # one try and one retry, no more
+        self.assertEqual(ctx.exception.category, "provider_rejected_request")
+        self.assertIn("refused the request", ctx.exception.explanation)
+        self.assertIn("HTTP 400", ctx.exception.cause)
+        self.assertEqual(self.count_messages(cid), 0)
+
+    def test_sending_the_same_message_again_after_a_failed_turn_stores_it_once(self) -> None:
+        cid = self.start()
+        with self.assertRaises(ChatError):
+            self.turn(cid, "SAME TEXT", Model([http_error(400), http_error(400)]))
+        again = Model([reply("Got it.")])
+        self.turn(cid, "SAME TEXT", again)
+        with FactStore(self.db) as store:
+            self.assertEqual(
+                store.get_messages(cid),
+                [{"role": "user", "content": "SAME TEXT"}, {"role": "assistant", "content": "Got it."}],
+            )
+        self.assertEqual(again.calls[0][2].count("SAME TEXT"), 1)  # and the model saw it once
+
+    def test_any_failed_turn_takes_its_message_back_whatever_the_cause(self) -> None:
+        cid = self.start()
+        self.turn(cid, "first", Model([reply("One.")]))
+        for failure in (llm.MissingKeyError("x"), llm.TransientLLMError("t", category="timeout"), "{bad", ):
+            with self.assertRaises(ChatError):
+                self.turn(cid, "second", Model([failure, "{still bad"]))
+        self.assertEqual(self.count_messages(cid), 2)  # only the first exchange
+
+    def test_the_one_retry_is_per_turn_not_per_model_call(self) -> None:
+        self.add_fact("fact_1", "u1", "Likes tea.")
+        cid = self.start()
+        model = Model([http_error(400), tools({"name": "list_memories"}), http_error(400)])
+        with self.assertRaises(ChatError) as ctx:
+            self.turn(cid, "what do you know?", model)
+        self.assertEqual(ctx.exception.category, "provider_rejected_request")
+        self.assertEqual(len(model.calls), 3)  # refused, retried, tool round, refused again: no second retry
+
+    def test_other_failures_are_not_retried(self) -> None:
+        cid = self.start()
+        for failure in (http_error(429), http_error(503), llm.KeyRejectedError("groq", 401)):
+            model = Model([failure, reply("never")])
+            with self.assertRaises(ChatError):
+                self.turn(cid, "hello", model)
+            self.assertEqual(len(model.calls), 1)
+
+    def test_a_tool_that_already_ran_stays_done_when_the_turn_then_fails(self) -> None:
+        self.add_fact("fact_1", "u1", "Likes tea.")
+        cid = self.start()
+        model = Model([tools({"name": "forget", "id": "fact_1"}), http_error(400), http_error(400)])
+        with self.assertRaises(ChatError):
+            self.turn(cid, "forget my tea", model)
+        self.assertEqual(self.fact_ids(), [])
+        self.assertEqual(self.count_messages(cid), 0)
+
+    def test_the_log_shows_status_and_error_type_but_never_the_providers_text(self) -> None:
+        cid = self.start()
+        with self.assertLogs("harmony_memory", level="DEBUG") as logs:
+            with self.assertRaises(ChatError):
+                self.turn(cid, "SENTINEL-USER-MESSAGE", Model([http_error(400), http_error(400)]))
+        text = "\n".join(logs.output)
+        self.assertIn("category=provider_rejected_request", text)
+        self.assertIn("cause=HTTP 400 (invalid_request_error)", text)
+        self.assertNotIn("SENTINEL", text)
+
+    def test_through_the_real_complete_the_llm_call_line_has_the_status_and_no_text(self) -> None:
+        def refuse(system, user):  # the label the real providers build: status and short type only
+            raise http_error(400, message="Groq API error 400 (invalid_request_error)")
+
+        llm.set_fake_responder(refuse)
+        with self.assertLogs("harmony_memory.llm", level="DEBUG") as logs:
+            with self.assertRaises(llm.ProviderHTTPError):
+                llm.complete("s", "u")
+        text = "\n".join(logs.output)
+        self.assertIn("outcome=400", text)
+        self.assertIn("invalid_request_error", text)
+
+    def test_a_refused_extraction_is_kept_for_a_retry_and_named_correctly(self) -> None:
+        cid = self.start()
+        self.turn(cid, "I like tea", Model([reply("Nice.")]))
+        result = self.end(cid, Model(extract=http_error(400)))
+        self.assertEqual((result.status, result.reason), ("failed", "provider_rejected_request"))
+        self.assertEqual(self.count_messages(cid), 2)
+        self.assertEqual(self.end(cid, Model(extract=EMPTY_EXTRACTION)).status, "processed")
+
+    def test_the_store_only_takes_back_an_unanswered_user_message_of_that_user(self) -> None:
+        cid = self.start()
+        with FactStore(self.db) as store:
+            store.append_message(cid, "u1", "user", "a", self.clock())
+            store.append_message(cid, "u1", "assistant", "b", self.clock())
+            self.assertFalse(store.discard_last_user_message(cid, "u1"))  # the last one is an answer
+            store.append_message(cid, "u1", "user", "c", self.clock())
+            self.assertFalse(store.discard_last_user_message(cid, "u2"))  # not this user's conversation
+            self.assertTrue(store.discard_last_user_message(cid, "u1"))
+            self.assertEqual([m["content"] for m in store.get_messages(cid)], ["a", "b"])
+
+
+# ===========================================================================================
+# what /end prints about the gate
+# ===========================================================================================
+
+
+class TestEndPrintsDroppedCounts(Base):
+    def test_dropped_line_has_every_category_and_only_numbers_and_labels(self) -> None:
+        import chat_cli
+
+        result = lifecycle.ExtractionResult(
+            "c", "processed", dropped_invalid=1, dropped_duplicate=2, dropped_over_cap=3,
+            dropped_forget_overlap=4, dropped_sensitive=5,
+            dropped_sensitive_by_category=(("health", 2), ("religion", 3)),
+        )
+        self.assertEqual(
+            chat_cli.dropped_line(result),
+            "Dropped: invalid 1, duplicate 2, over cap 3, forget overlap 4, sensitive 5 (health 2, religion 3).",
+        )
+        zeros = chat_cli.dropped_line(lifecycle.ExtractionResult("c", "processed"))
+        self.assertEqual(zeros, "Dropped: invalid 0, duplicate 0, over cap 0, forget overlap 0, sensitive 0.")
+
+    def test_end_prints_the_saved_line_then_the_dropped_counts_from_the_real_gate(self) -> None:
+        self.add_fact("fact_t", "u1", "Likes tea.", topics=("drinks",))
+        model = Model(
+            [reply("Ok.")],
+            extract=extraction(
+                candidate("Likes jazz.", ["music"]),                                       # stored
+                candidate("SENTINEL-HEALTH-FACT has asthma.", ["health"], sensitive="health"),  # no consent
+                candidate("Likes tea.", ["drinks"]),                                       # duplicate
+                candidate("SENTINEL-BAD-SUBJECT.", ["misc"], subject="stranger"),          # invalid
+            ),
+        )
+        code, out = TestChatCli.run_cli(self, ["I like jazz, and tea, and I have SENTINEL asthma", "/end", "/quit"], model)
+        text = "\n".join(out)
+        self.assertIn("Saved: 1 added, 0 replaced, 0 deleted.", out)
+        dropped = [line for line in out if line.startswith("Dropped:")]
+        self.assertEqual(
+            dropped, ["Dropped: invalid 1, duplicate 1, over cap 0, forget overlap 0, sensitive 1 (health 1)."]
+        )
+        self.assertNotIn("SENTINEL-HEALTH-FACT", text)  # counts only, never the dropped text
+        self.assertNotIn("SENTINEL-BAD-SUBJECT", text)
+        self.assertLess(out.index("Saved: 1 added, 0 replaced, 0 deleted."), out.index(dropped[0]))
+
+    def test_the_forget_overlap_count_shows_up_too(self) -> None:
+        self.add_fact("fact_a", "u1", "Volunteers at the temple.", topics=("volunteering",))
+        model = Model(
+            [tools({"name": "forget", "id": "fact_a"}), reply("Deleted."), reply("Ok.")],
+            extract=extraction(candidate("Volunteers on Saturdays.", ["volunteering"])),
+        )
+        code, out = TestChatCli.run_cli(self, ["forget that I volunteer", "I volunteer on Saturdays", "/end", "/quit"], model)
+        self.assertIn("Dropped: invalid 0, duplicate 0, over cap 0, forget overlap 1, sensitive 0.", out)
 
 
 if __name__ == "__main__":

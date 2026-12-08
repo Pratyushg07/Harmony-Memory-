@@ -27,6 +27,7 @@ from .lifecycle import (
     STATUS_FAILED,
     STATUS_PROCESSED,
     STATUS_SKIPPED,
+    STATUS_WAITING,
     ExtractionResult,
     default_db_path,
     is_ended,
@@ -92,6 +93,9 @@ def sweep(
         result = process_conversation(db_path, cid, complete=complete, now_fn=clock)
         if result.status in (STATUS_ALREADY, STATUS_BUSY):
             continue  # someone else has it or has just finished it: not ours to count
+        if result.status == STATUS_WAITING:
+            report.waiting += 1  # an earlier chat of this user failed in another run: it goes first
+            continue
         report.results.append(result)
         if result.status == STATUS_FAILED:
             blocked.add(uid)

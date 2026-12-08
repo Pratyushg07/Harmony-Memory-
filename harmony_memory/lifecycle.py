@@ -36,6 +36,7 @@ STATUS_FAILED = "failed"
 STATUS_ALREADY = "already_processed"
 STATUS_BUSY = "busy"  # another caller is extracting it right now
 STATUS_NOT_FOUND = "not_found"
+STATUS_WAITING = "waiting"  # an earlier chat of this user failed its extraction: this one goes after it
 
 
 class ConversationClosed(Exception):
@@ -102,6 +103,10 @@ class ExtractionResult:
     deleted: int = 0
     dropped_forget_overlap: int = 0
     dropped_sensitive: int = 0
+    dropped_invalid: int = 0
+    dropped_duplicate: int = 0
+    dropped_over_cap: int = 0
+    dropped_sensitive_by_category: tuple[tuple[str, int], ...] = ()  # (health, 1): labels, never text
 
 
 def start_conversation(
@@ -139,6 +144,10 @@ def process_conversation(
             return ExtractionResult(conversation_id, STATUS_NOT_FOUND)
         if row["processed"]:
             return ExtractionResult(conversation_id, STATUS_ALREADY)
+        # Extraction order only: a chat whose extraction has failed holds the later ones of the same
+        # user back until it succeeds or is given up. Chatting never waits for anything.
+        if store.earlier_failed_conversations(conversation_id, max_attempts()):
+            return ExtractionResult(conversation_id, STATUS_WAITING, "earlier_failed")
         if not store.claim_conversation(conversation_id, now_iso, CLAIM_STALE_SECONDS):
             return ExtractionResult(conversation_id, STATUS_BUSY)
         try:
@@ -147,6 +156,29 @@ def process_conversation(
             logger.error("extraction_error conv=%s error_type=%s", conversation_id, type(exc).__name__)
             store.record_failure(conversation_id, "internal_error")
             return ExtractionResult(conversation_id, STATUS_FAILED, "internal_error", type(exc).__name__)
+
+
+def process_in_order(
+    db_path: str,
+    conversation_id: str,
+    *,
+    complete: Optional[Callable[[str, str], str]] = None,
+    now_fn: Optional[Callable[[], str]] = None,
+) -> ExtractionResult:
+    """Extract this conversation, after any earlier failed one of the same user has been retried.
+
+    The earlier ones are tried oldest first. If one fails again, this conversation is not
+    extracted: the result is waiting, carrying that failure's category and cause so the caller can
+    say why. Nothing is lost; the sweep goes on from there."""
+    with FactStore(db_path) as store:
+        earlier = store.earlier_failed_conversations(conversation_id, max_attempts())
+    for earlier_id in earlier:
+        result = process_conversation(db_path, earlier_id, complete=complete, now_fn=now_fn)
+        if result.status == STATUS_FAILED:
+            return ExtractionResult(conversation_id, STATUS_WAITING, result.reason, result.cause)
+        if result.status in (STATUS_BUSY, STATUS_WAITING):
+            return ExtractionResult(conversation_id, STATUS_WAITING, "earlier_failed")
+    return process_conversation(db_path, conversation_id, complete=complete, now_fn=now_fn)
 
 
 def _extract_claimed(
@@ -186,6 +218,10 @@ def _extract_claimed(
             added=len(report.added_ids), replaced=len(report.replaced_ids), deleted=len(report.deleted_ids),
             dropped_forget_overlap=report.dropped_forget_overlap,
             dropped_sensitive=sum(report.dropped_sensitive.values()),
+            dropped_invalid=report.dropped_invalid_count,
+            dropped_duplicate=report.dropped_duplicate_count,
+            dropped_over_cap=report.dropped_over_cap_count,
+            dropped_sensitive_by_category=tuple(sorted(report.dropped_sensitive.items())),
         )
 
     reason = report.aborted_reason or failure_reason or "unknown"
@@ -209,4 +245,4 @@ def end_conversation(
     logger.info("conversation_ended conv=%s", conversation_id)
     if not extract:
         return ExtractionResult(conversation_id, "ended")
-    return process_conversation(db_path, conversation_id, complete=complete, now_fn=now_fn)
+    return process_in_order(db_path, conversation_id, complete=complete, now_fn=now_fn)

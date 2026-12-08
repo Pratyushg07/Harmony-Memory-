@@ -49,14 +49,30 @@ def _facts_lines(db_path: str, user_id: str, now_iso: str) -> list[str]:
     return lines
 
 
+def dropped_line(result: lifecycle.ExtractionResult) -> str:
+    """What the gate dropped, by category: counts and category names only, never any fact text."""
+    sensitive = f"sensitive {result.dropped_sensitive}"
+    if result.dropped_sensitive_by_category:
+        sensitive += " (" + ", ".join(f"{name} {n}" for name, n in result.dropped_sensitive_by_category) + ")"
+    return (
+        f"Dropped: invalid {result.dropped_invalid}, duplicate {result.dropped_duplicate}, "
+        f"over cap {result.dropped_over_cap}, forget overlap {result.dropped_forget_overlap}, {sensitive}."
+    )
+
+
 def _result_line(result: lifecycle.ExtractionResult) -> str:
     if result.status == lifecycle.STATUS_PROCESSED:
-        extra = ""
-        if result.dropped_forget_overlap:
-            extra += f", {result.dropped_forget_overlap} dropped because you had forgotten that topic"
-        if result.dropped_sensitive:
-            extra += f", {result.dropped_sensitive} sensitive dropped (no consent)"
-        return f"Saved: {result.added} added, {result.replaced} replaced, {result.deleted} deleted{extra}."
+        return (
+            f"Saved: {result.added} added, {result.replaced} replaced, {result.deleted} deleted.\n"
+            + dropped_line(result)
+        )
+    if result.status == lifecycle.STATUS_WAITING:
+        why = explain(result.reason, result.cause) if result.reason and result.reason != "earlier_failed" else ""
+        return (
+            "This chat is kept and will be extracted after an earlier chat of yours that could not be "
+            "extracted yet (nothing is lost, and you can keep chatting). " + why
+            + " Run `python -m harmony_memory.sweep` to retry them in order."
+        ).replace("  ", " ")
     if result.status == lifecycle.STATUS_SKIPPED:
         return "Nothing saved: this chat was flagged as someone other than the account owner."
     if result.status == lifecycle.STATUS_FAILED:
@@ -65,6 +81,11 @@ def _result_line(result: lifecycle.ExtractionResult) -> str:
             + " The chat is kept; run `python -m harmony_memory.sweep` to try again."
         )
     return f"Extraction not run ({result.status})."
+
+
+def _show(out: Callable[[str], None], text: str) -> None:
+    for line in text.split("\n"):
+        out(line)
 
 
 def run(
@@ -117,7 +138,7 @@ def run(
             continue
         if line == "/end":
             result = lifecycle.end_conversation(db_path, conversation_id, complete=complete, now_fn=clock)
-            out(_result_line(result))
+            _show(out, _result_line(result))
             conversation_id = lifecycle.start_conversation(db_path, user_id, now_fn=clock)
             out("New chat started.")
             continue
@@ -131,7 +152,7 @@ def run(
             except ConversationClosed:
                 # Idle too long: that chat is ended. Extract it, then carry on in a new one.
                 out("(That chat had been idle too long and has ended.)")
-                out(_result_line(lifecycle.process_conversation(db_path, conversation_id, complete=complete, now_fn=clock)))
+                _show(out, _result_line(lifecycle.process_in_order(db_path, conversation_id, complete=complete, now_fn=clock)))
                 conversation_id = lifecycle.start_conversation(db_path, user_id, now_fn=clock)
                 continue
             except ChatError as exc:

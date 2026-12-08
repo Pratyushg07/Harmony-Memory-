@@ -401,7 +401,7 @@ class TestOpenAICompat(unittest.TestCase):
                 self.assertEqual((len(ns.mod.calls), ns.sleeps), (2, [2.0]))
         _, error, ns, _ = self.run_complete([self.fake_status(400, body={}), "never"])
         self.assertEqual(len(ns.mod.calls), 1)
-        self.assertEqual(llm.classify_failure(error)[0], "provider_unavailable")
+        self.assertEqual(llm.classify_failure(error)[0], "provider_rejected_request")
 
     def test_5xx_every_time_is_provider_unavailable(self) -> None:
         err = self.fake_status(503, body={})

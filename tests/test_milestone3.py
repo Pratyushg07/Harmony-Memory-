@@ -1045,9 +1045,9 @@ class TestNotRunReasons(ReplayTestBase):
                 self.assertNotIn(self.SECRET, str(ctx.exception) + repr(ctx.exception))
                 self.assertIsNone(ctx.exception.__cause__)  # the original error text is not chained in
 
-    def test_other_client_errors_are_still_provider_unavailable(self) -> None:
+    def test_other_client_errors_are_provider_rejected_request(self) -> None:
         model, calls = self._rejecting(400)
-        self.assertEqual(self.detail(model).reason, "provider_unavailable")
+        self.assertEqual(self.detail(model).reason, "provider_rejected_request")
         self.assertEqual(len(calls), 1)
 
     def test_a_rejected_fallback_key_is_reported_too(self) -> None:

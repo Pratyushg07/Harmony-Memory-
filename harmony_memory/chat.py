@@ -27,6 +27,7 @@ from . import llm
 from .extractor import strip_code_fences
 from .lifecycle import ConversationClosed, is_idle, utc_now_iso
 from .models import Fact
+from .config import ABORT_REQUEST_REJECTED
 from .problems import explain
 from .store import FactStore, parse_iso, select_facts_for_prompt
 
@@ -38,12 +39,16 @@ TOOL_NAMES = ("forget", "list_memories", "flag_other_speaker")
 MAX_TOOL_ROUNDS = 3  # model calls that may end in tool calls, before it must give a reply
 MAX_TOOL_CALLS_PER_ROUND = 5
 HISTORY_MESSAGES = 40  # how much of the conversation the model sees each turn
+REJECTED_RETRIES_PER_TURN = 1  # a provider 4xx such as a 400 is retried once per turn, then shown
+REJECTED_RETRY_PAUSE_SECONDS = 1.0
+_sleep = time.sleep
 _FALLBACK_REPLY = "Sorry, I couldn't put an answer together just now. Could you say that again?"
 
 
 class ChatError(Exception):
     """The reply could not be produced. category is one of config.py's abort categories
-    (missing_key, key_rejected, rate_limited, timeout, provider_unavailable, invalid_output);
+    (missing_key, key_rejected, rate_limited, timeout, provider_unavailable,
+    provider_rejected_request, invalid_output);
     explanation says what happened and what to do. Never holds a key or any message text."""
 
     def __init__(self, category: str, cause: str = "") -> None:
@@ -191,10 +196,14 @@ def _parse_reply(raw: str) -> Optional[tuple[str, list[Any]]]:
 
 
 def _model_turn(
-    complete: Callable[[str, str], str], system: str, user: str
+    complete: Callable[[str, str], str], system: str, user: str, rejected_retries: list[int]
 ) -> tuple[str, list[Any]]:
-    """One model call (with one retry on a broken answer). Raises ChatError on failure."""
-    for attempt in range(2):
+    """One model call (with one retry on a broken answer). Raises ChatError on failure.
+
+    A provider that refuses the request (a 400, say) is retried once per turn: rejected_retries
+    holds what is left of that one retry and is shared by every call of the turn."""
+    attempt = 0
+    while attempt < 2:
         prompt = user if attempt == 0 else (
             user + "\n\nIMPORTANT: Your previous answer was not valid JSON. Reply with ONLY the JSON object."
         )
@@ -202,8 +211,16 @@ def _model_turn(
             raw = complete(system, prompt)
         except Exception as exc:  # noqa: BLE001 - classified, never logged with content
             category, cause = llm.classify_failure(exc)
-            logger.error("chat_model_failed error_type=%s category=%s", type(exc).__name__, category)
+            logger.error(
+                "chat_model_failed error_type=%s category=%s cause=%s", type(exc).__name__, category, cause or "-"
+            )
+            if category == ABORT_REQUEST_REJECTED and rejected_retries[0] > 0:
+                rejected_retries[0] -= 1
+                logger.warning("chat_retry category=%s", category)
+                _sleep(REJECTED_RETRY_PAUSE_SECONDS)
+                continue
             raise ChatError(category, cause) from None
+        attempt += 1
         parsed = _parse_reply(raw)
         if parsed is not None:
             return parsed
@@ -223,7 +240,8 @@ def chat_turn(
 
     Raises ConversationClosed if the conversation is over (ended, idle too long, already
     processed, or not this user's): the caller starts a new one. Raises ChatError if the model
-    could not answer; the user's message stays in the conversation.
+    could not answer. The user's message is then taken back out of the conversation, so sending it
+    again does not store it twice (a tool that already ran, such as forget, stays done).
     """
     complete_fn = complete or llm.complete
     now_iso = (now_fn or utc_now_iso)()
@@ -246,8 +264,14 @@ def chat_turn(
 
     user_prompt = "conversation (JSON, newest message last):\n" + json.dumps(history, ensure_ascii=False)
     reply = ""
+    rejected_retries = [REJECTED_RETRIES_PER_TURN]
     for round_no in range(MAX_TOOL_ROUNDS + 1):
-        reply, calls = _model_turn(complete_fn, read.system_prompt, user_prompt)
+        try:
+            reply, calls = _model_turn(complete_fn, read.system_prompt, user_prompt, rejected_retries)
+        except Exception:  # a failed turn leaves no trace of this message
+            with FactStore(db_path) as store:
+                store.discard_last_user_message(conversation_id, user_id)
+            raise
         result.model_calls += 1
         if not calls or round_no == MAX_TOOL_ROUNDS:
             break

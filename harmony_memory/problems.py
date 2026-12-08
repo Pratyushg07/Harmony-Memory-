@@ -15,6 +15,7 @@ from .config import (
     ABORT_MISSING_KEY,
     ABORT_PROVIDER_UNAVAILABLE,
     ABORT_RATE_LIMITED,
+    ABORT_REQUEST_REJECTED,
     ABORT_TIMEOUT,
 )
 
@@ -40,6 +41,11 @@ def key_rejected_message(cause: Optional[str] = None) -> str:
     )
 
 
+REQUEST_REJECTED_MESSAGE = (
+    "The model provider refused the request. This usually works if you try again. "
+    "If it keeps happening, look at the log line llm_request_rejected for the status and error type."
+)
+
 INVALID_OUTPUT_MESSAGE = "The model returned an answer we couldn't use after one retry."
 
 # What to do about it, once, whatever the category.
@@ -63,6 +69,8 @@ def explain(category: str, cause: Optional[str] = None) -> str:
     if category in (ABORT_TIMEOUT, ABORT_PROVIDER_UNAVAILABLE):
         detail = category + (f" ({cause})" if cause else "")
         return f"{_BUSY_ADVICE} Cause: {detail}."
+    if category == ABORT_REQUEST_REJECTED:
+        return REQUEST_REJECTED_MESSAGE + (f" Cause: {cause}." if cause else "")
     if category == ABORT_INVALID_OUTPUT:
         return INVALID_OUTPUT_MESSAGE
     return f"This conversation was left unprocessed ({category})."

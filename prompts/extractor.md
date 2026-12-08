@@ -28,6 +28,7 @@ Skip:
 ## Fact Format
 - `text`: one short, standalone sentence in English with relative dates converted to real dates using `now`. Always write `text` in English regardless of the language of the chat. For keyed facts, put the actual value in `text` (for example, `"Lives in Pune."` or `"Prefers kilometres."`).
 - `subject`: `"user"` or `"relation:Name"` with a lowercase relation (e.g., `"wife:Emiko"`, `"sister:Kavya"`).
+  - If the user names the relative, use `relation:Name`. If the user mentions a relative's event WITHOUT naming the relative ("my sister's wedding in Jaipur on 20 December"), still store it, as a fact about the user with subject `"user"`, for example "Is attending their sister's wedding on 2026-12-20 in Jaipur." with `expires_at` just after the event (`2026-12-20`). Never invent a name, and never use a `relation:` subject without a real name.
 - `key`: use one of the allowed single-value slot keys (`{{ALLOWED_KEYS}}`) ONLY when the fact represents that exact single-value slot. Everything else must have `key: null`.
   - `name`: the user's own name.
   - `birthday`: the user's date of birth.
