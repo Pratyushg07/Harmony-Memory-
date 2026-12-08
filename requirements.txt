@@ -1,0 +1,9 @@
+# Needed for the Gemini provider (imported only when that provider is used)
+google-genai
+# Optional: a CA bundle for TLS, used if installed (helps on some Macs)
+certifi
+
+# Optional, not needed for the tests or the Groq provider:
+#   openai      only for the openai_compat provider (pip install openai)
+#   pytest      the tests are unittest-based; `python -m pytest` also runs them
+#   playwright  one browser test, skipped when it is not installed
