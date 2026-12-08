@@ -133,6 +133,66 @@ class FactStore:
             )
         return cur.rowcount
 
+    def _record_forgotten_topics_for_user(self, user_id: str, topics: Iterable[str]) -> int:
+        """Inside an open transaction: add these topic words (never text) to every unprocessed
+        conversation of the user, so a chat that is still open cannot bring the facts back at its
+        extraction. Returns how many conversations were touched."""
+        new = sorted({t.strip().lower() for t in topics if isinstance(t, str) and t.strip()})
+        if not new:
+            return 0
+        rows = self.conn.execute(
+            "SELECT conversation_id, forgotten_topics FROM conversations WHERE user_id = ? AND processed = 0",
+            (user_id,),
+        ).fetchall()
+        for row in rows:
+            merged = list(json.loads(row["forgotten_topics"] or "[]"))
+            merged += [t for t in new if t not in merged]
+            self.conn.execute(
+                "UPDATE conversations SET forgotten_topics = ? WHERE conversation_id = ?",
+                (json.dumps(merged), row["conversation_id"]),
+            )
+        return len(rows)
+
+    def forget_fact_everywhere(self, user_id: str, fact_id: str) -> Optional[Fact]:
+        """Delete one fact for good (the Memory page's Delete) and, in the same transaction, record
+        its topic words in this user's unprocessed conversations. Returns the deleted Fact, or None
+        if this user has no such fact."""
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            fact = self.get_fact_by_id(user_id, fact_id)
+            if fact is None:
+                self.conn.rollback()
+                return None
+            self.conn.execute("DELETE FROM facts WHERE user_id = ? AND id = ?", (user_id, fact_id))
+            self._record_forgotten_topics_for_user(user_id, fact.topics)
+            self.conn.commit()
+            return fact
+        except Exception:
+            self.conn.rollback()
+            raise
+
+    def delete_everything_for_user(self, user_id: str) -> tuple[int, int]:
+        """The Memory page's Delete all, in one transaction: every fact of this user, and the
+        stored messages of all this user's conversations. The topic words of the deleted facts go to
+        the user's unprocessed conversations. Returns (facts deleted, messages wiped)."""
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            topics: list[str] = []
+            for fact in self.get_all_facts(user_id):
+                topics.extend(fact.topics)
+            facts = self.conn.execute("DELETE FROM facts WHERE user_id = ?", (user_id,)).rowcount
+            messages = self.conn.execute(
+                "DELETE FROM messages WHERE conversation_id IN "
+                "(SELECT conversation_id FROM conversations WHERE user_id = ?)",
+                (user_id,),
+            ).rowcount
+            self._record_forgotten_topics_for_user(user_id, topics)
+            self.conn.commit()
+            return facts, messages
+        except Exception:
+            self.conn.rollback()
+            raise
+
     def is_conversation_processed(self, conversation_id: str) -> bool:
         """Return True if the conversation has already been processed."""
         row = self.conn.execute(

@@ -1,0 +1,421 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Harmony</title>
+<style>
+  :root {
+    --bg: #f6f6f3; --panel: #ffffff; --text: #1d1d1b; --muted: #6a6a64; --line: #deded8;
+    --accent: #2f5d50; --accent-text: #ffffff; --user: #e3efe9; --danger: #b3261e; --warn: #8a5a00; --warn-bg: #fff3d6;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #151514; --panel: #1f1f1d; --text: #ecece8; --muted: #a3a39b; --line: #35352f;
+      --accent: #7fc4ae; --accent-text: #0f1a16; --user: #26372f; --danger: #ff8a80; --warn: #ffd37a; --warn-bg: #3a3017;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    display: flex; flex-direction: column;
+  }
+  header { padding: 12px 16px 8px; border-bottom: 1px solid var(--line); background: var(--panel); }
+  .bar { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; justify-content: space-between; max-width: 760px; margin: 0 auto; }
+  h1 { font-size: 1.15rem; margin: 0; }
+  .picker { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  label { color: var(--muted); font-size: 0.9rem; }
+  .note { max-width: 760px; margin: 6px auto 0; font-size: 0.82rem; color: var(--muted); }
+  nav { display: flex; gap: 6px; max-width: 760px; margin: 10px auto 0; }
+  nav button { flex: 1; }
+  button, select, input, textarea {
+    font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--line);
+    border-radius: 10px; padding: 10px 12px; min-height: 44px;
+  }
+  button { cursor: pointer; }
+  button.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+  button.tab[aria-selected="true"] { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+  button.danger { color: var(--danger); border-color: var(--danger); }
+  button:disabled { opacity: 0.55; cursor: default; }
+  main { flex: 1; min-height: 0; width: 100%; max-width: 760px; margin: 0 auto; display: flex; flex-direction: column; }
+  section { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 12px 16px 16px; }
+  section[hidden] { display: none; }
+  #log { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding: 4px 0 12px; }
+  .msg { max-width: 88%; padding: 9px 12px; border-radius: 14px; white-space: pre-wrap; overflow-wrap: anywhere; border: 1px solid var(--line); background: var(--panel); }
+  .msg.me { align-self: flex-end; background: var(--user); }
+  .msg.bot { align-self: flex-start; }
+  .msg.system { align-self: center; max-width: 100%; border: 0; background: transparent; color: var(--muted); font-size: 0.88rem; text-align: center; }
+  .msg.error { align-self: stretch; max-width: 100%; border-color: var(--danger); color: var(--danger); }
+  form { display: flex; gap: 8px; align-items: flex-end; }
+  textarea { flex: 1; resize: none; min-height: 46px; max-height: 140px; }
+  .row { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+  h2 { font-size: 1.05rem; margin: 4px 0 4px; }
+  .lead { color: var(--muted); margin: 0 0 12px; font-size: 0.93rem; }
+  ul#facts { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; overflow-y: auto; }
+  ul#facts li { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; display: flex; gap: 10px; align-items: flex-start; justify-content: space-between; }
+  .fact-body { min-width: 0; flex: 1; }
+  .fact-text { overflow-wrap: anywhere; }
+  .meta { margin-top: 4px; display: flex; flex-wrap: wrap; gap: 4px 8px; font-size: 0.82rem; color: var(--muted); }
+  .badge { border-radius: 999px; padding: 1px 8px; border: 1px solid var(--line); }
+  .badge.expired { color: var(--warn); background: var(--warn-bg); border-color: var(--warn); font-weight: 600; }
+  li.is-expired .fact-text { color: var(--muted); }
+  .empty { color: var(--muted); padding: 14px 4px; }
+  .confirm { margin-top: 10px; padding: 12px; border: 1px solid var(--danger); border-radius: 12px; background: var(--panel); }
+  .confirm[hidden] { display: none; }
+  .status { min-height: 1.3em; font-size: 0.88rem; color: var(--muted); margin-top: 6px; }
+  .sr { position: absolute; left: -9999px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="bar">
+    <h1>Harmony</h1>
+    <div class="picker">
+      <label for="user">User</label>
+      <select id="user" aria-label="User"></select>
+      <span id="newbox" hidden>
+        <label class="sr" for="newuser">New user id</label>
+        <input id="newuser" placeholder="new user id" maxlength="40" autocomplete="off" autocapitalize="off" spellcheck="false" size="12">
+        <button id="newgo" type="button">Use</button>
+      </span>
+    </div>
+  </div>
+  <p class="note" id="demo-note"></p>
+  <nav role="tablist">
+    <button class="tab" id="tab-chat" role="tab" aria-selected="true" type="button">Chat</button>
+    <button class="tab" id="tab-memory" role="tab" aria-selected="false" type="button"></button>
+  </nav>
+</header>
+
+<main>
+  <section id="chat" aria-label="Chat">
+    <div id="log" aria-live="polite"></div>
+    <form id="form" autocomplete="off">
+      <label class="sr" for="text">Message</label>
+      <textarea id="text" rows="1" placeholder="Write a message" maxlength="8000"></textarea>
+      <button class="primary" id="send" type="submit">Send</button>
+    </form>
+    <div class="row">
+      <button id="end" type="button"></button>
+    </div>
+    <div class="status" id="chat-status" role="status"></div>
+  </section>
+
+  <section id="memory" aria-label="Settings, Memory" hidden>
+    <h2 id="memory-title"></h2>
+    <p class="lead" id="memory-lead"></p>
+    <ul id="facts"></ul>
+    <p class="empty" id="empty" hidden></p>
+    <div class="row">
+      <button id="refresh" type="button">Refresh</button>
+      <button id="delall" class="danger" type="button">Delete all</button>
+    </div>
+    <div class="confirm" id="confirm" hidden>
+      <div id="confirm-text"></div>
+      <div class="row">
+        <button id="confirm-yes" class="danger" type="button">Yes, delete all</button>
+        <button id="confirm-no" type="button">Cancel</button>
+      </div>
+    </div>
+    <div class="status" id="memory-status" role="status"></div>
+  </section>
+</main>
+
+<script>
+(function () {
+  "use strict";
+  // Every piece of text from the server, from a person or from a stored fact goes into the page
+  // with textContent. Nothing is ever put into the page as HTML.
+
+  var USER_RE = /^[A-Za-z0-9_-]{1,40}$/;
+  var $ = function (id) { return document.getElementById(id); };
+  var state = { user: "u1", convs: {}, logs: {}, busy: false };
+
+  function el(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = text;
+    return node;
+  }
+
+  function api(method, path, body) {
+    var init = { method: method, headers: {} };
+    if (body !== undefined) {
+      init.headers["Content-Type"] = "application/json";
+      init.body = JSON.stringify(body);
+    }
+    return fetch(path, init).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (data) {
+        return { ok: res.ok, status: res.status, data: data };
+      });
+    });
+  }
+
+  // ---- fixed wording (set with textContent, like everything else)
+  $("demo-note").textContent = "Demo only: there is no login. Anyone who opens this page can pick any user.";
+  $("tab-memory").textContent = "Settings › Memory";
+  $("end").textContent = "End chat and save what I told you";
+  $("memory-title").textContent = "Settings › Memory";
+
+  // ---- users
+  function addUserOption(id) {
+    var select = $("user");
+    for (var i = 0; i < select.options.length; i++) if (select.options[i].value === id) return;
+    var option = el("option", "", id);
+    option.value = id;
+    select.insertBefore(option, select.querySelector("option[data-new]"));
+  }
+  ["u1", "u2", "u3", "u4", "u5", "u6"].forEach(addUserOption);
+  (function () {
+    var option = el("option", "", "New user…");
+    option.value = "__new__";
+    option.setAttribute("data-new", "1");
+    $("user").appendChild(option);
+  })();
+  $("user").value = state.user;
+
+  function setUser(id) {
+    state.user = id;
+    $("newbox").hidden = true;
+    renderLog();
+    $("chat-status").textContent = "";
+    $("memory-status").textContent = "";
+    $("confirm").hidden = true;
+    updateMemoryTexts();
+    if (!$("memory").hidden) loadMemories();
+  }
+  $("user").addEventListener("change", function () {
+    var value = $("user").value;
+    if (value === "__new__") {
+      $("newbox").hidden = false;
+      $("newuser").focus();
+      $("user").value = state.user;
+      return;
+    }
+    setUser(value);
+  });
+  function useNewUser() {
+    var id = $("newuser").value.trim();
+    if (!USER_RE.test(id)) {
+      $("chat-status").textContent = "A user id can use letters, digits, - and _ (up to 40).";
+      return;
+    }
+    addUserOption(id);
+    $("user").value = id;
+    $("newuser").value = "";
+    setUser(id);
+  }
+  $("newgo").addEventListener("click", useNewUser);
+  $("newuser").addEventListener("keydown", function (e) {
+    if (e.key === "Enter") { e.preventDefault(); useNewUser(); }
+  });
+
+  // ---- tabs
+  function showTab(name) {
+    var chat = name === "chat";
+    $("chat").hidden = !chat;
+    $("memory").hidden = chat;
+    $("tab-chat").setAttribute("aria-selected", String(chat));
+    $("tab-memory").setAttribute("aria-selected", String(!chat));
+    if (!chat) loadMemories();
+  }
+  $("tab-chat").addEventListener("click", function () { showTab("chat"); });
+  $("tab-memory").addEventListener("click", function () { showTab("memory"); });
+
+  // ---- chat
+  function log() {
+    if (!state.logs[state.user]) state.logs[state.user] = [];
+    return state.logs[state.user];
+  }
+  function renderLog() {
+    var box = $("log");
+    box.textContent = "";
+    log().forEach(function (m) { box.appendChild(el("div", "msg " + m.kind, m.text)); });
+    box.scrollTop = box.scrollHeight;
+  }
+  function addMessage(kind, text) {
+    log().push({ kind: kind, text: text });
+    renderLog();
+  }
+  function setBusy(busy) {
+    state.busy = busy;
+    $("send").disabled = busy;
+    $("end").disabled = busy;
+  }
+
+  $("form").addEventListener("submit", function (event) {
+    event.preventDefault();
+    var message = $("text").value.trim();
+    if (!message || state.busy) return;
+    var user = state.user;
+    addMessage("me", message);
+    setBusy(true);
+    $("chat-status").textContent = "Thinking…";
+    api("POST", "/api/chat", {
+      user_id: user,
+      conversation_id: state.convs[user] || undefined,
+      message: message
+    }).then(function (res) {
+      setBusy(false);
+      $("chat-status").textContent = "";
+      if (res.data && res.data.conversation_id) state.convs[user] = res.data.conversation_id;
+      if (res.ok) {
+        $("text").value = "";
+        state.logs[user].push({ kind: "bot", text: res.data.reply });
+      } else {
+        // The message was not kept by the server: it stays in the box so it can be sent again.
+        state.logs[user].pop();
+        var why = res.data && res.data.message ? res.data.message : "Something went wrong (" + res.status + "). Please try again.";
+        state.logs[user].push({ kind: "error", text: why });
+      }
+      if (state.user === user) renderLog();
+    }).catch(function () {
+      setBusy(false);
+      $("chat-status").textContent = "";
+      state.logs[user].pop();
+      state.logs[user].push({ kind: "error", text: "Could not reach the server. Please try again." });
+      if (state.user === user) renderLog();
+    });
+  });
+  $("text").addEventListener("keydown", function (e) {
+    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("form").requestSubmit(); }
+  });
+
+  function savedSummary(data) {
+    if (data.status === "processed") {
+      var text = "Saved: " + data.added + " new, " + data.replaced + " updated, " + data.deleted + " removed.";
+      var d = data.dropped || {};
+      var parts = [];
+      if (d.invalid) parts.push(d.invalid + " invalid");
+      if (d.duplicate) parts.push(d.duplicate + " duplicate");
+      if (d.over_cap) parts.push(d.over_cap + " over the limit");
+      if (d.forget_overlap) parts.push(d.forget_overlap + " on a topic you deleted");
+      if (d.sensitive) parts.push(d.sensitive + " sensitive without your OK");
+      if (parts.length) text += " Not saved: " + parts.join(", ") + ".";
+      return text;
+    }
+    if (data.status === "skipped") return "Nothing was saved from this chat.";
+    if (data.status === "waiting") return "This chat is kept and will be saved after an earlier chat that could not be processed yet.";
+    if (data.status === "failed") return "The chat could not be processed just now. It is kept and will be tried again.";
+    return "Nothing to save.";
+  }
+  $("end").addEventListener("click", function () {
+    var user = state.user;
+    var conv = state.convs[user];
+    if (!conv) { $("chat-status").textContent = "There is no open chat to end."; return; }
+    setBusy(true);
+    $("chat-status").textContent = "Saving…";
+    api("POST", "/api/end", { user_id: user, conversation_id: conv }).then(function (res) {
+      setBusy(false);
+      $("chat-status").textContent = "";
+      if (res.ok) {
+        delete state.convs[user];
+        state.logs[user].push({ kind: "system", text: savedSummary(res.data) + " Your next message starts a new chat." });
+      } else {
+        delete state.convs[user];
+        state.logs[user].push({ kind: "system", text: "That chat had already ended. Your next message starts a new chat." });
+      }
+      if (state.user === user) renderLog();
+    }).catch(function () {
+      setBusy(false);
+      $("chat-status").textContent = "Could not reach the server. Please try again.";
+    });
+  });
+
+  // ---- Settings > Memory
+  function updateMemoryTexts() {
+    $("memory-lead").textContent =
+      "What Harmony has saved about " + state.user + " from finished chats. It uses these only when they are relevant, " +
+      "and it never brings them up on its own. You can delete any of them, or all of them, at any time.";
+    $("confirm-text").textContent =
+      "Delete everything saved for " + state.user + " and any chat messages that have not been processed yet? This cannot be undone.";
+  }
+  function factLine(fact) {
+    var li = el("li", fact.expired ? "is-expired" : "");
+    var body = el("div", "fact-body");
+    body.appendChild(el("div", "fact-text", fact.text));
+    var meta = el("div", "meta");
+    meta.appendChild(el("span", "", fact.scope === "global" ? "Applies to most replies" : "Used only when relevant"));
+    if (fact.sensitive && fact.sensitive !== "none") meta.appendChild(el("span", "", "Sensitive: " + fact.sensitive.replace(/_/g, " ")));
+    if (fact.expired) {
+      meta.appendChild(el("span", "badge expired", "expired"));
+      meta.appendChild(el("span", "", "Ended " + fact.expires_at + ", no longer used"));
+    } else if (fact.expires_at) {
+      meta.appendChild(el("span", "", "Expires " + fact.expires_at));
+    }
+    body.appendChild(meta);
+    li.appendChild(body);
+    var del = el("button", "danger", "Delete");
+    del.type = "button";
+    del.setAttribute("aria-label", "Delete this memory");
+    del.addEventListener("click", function () { deleteOne(fact.id, li, del); });
+    li.appendChild(del);
+    return li;
+  }
+  function renderFacts(memories) {
+    var list = $("facts");
+    list.textContent = "";
+    memories.forEach(function (fact) { list.appendChild(factLine(fact)); });
+    showEmptyState();
+  }
+  function showEmptyState() {
+    var none = $("facts").children.length === 0;
+    $("empty").hidden = !none;
+    if (none) $("empty").textContent = "Nothing is saved for " + state.user + ".";
+  }
+  function loadMemories() {
+    var user = state.user;
+    updateMemoryTexts();
+    $("memory-status").textContent = "Loading…";
+    api("GET", "/api/memories?user_id=" + encodeURIComponent(user)).then(function (res) {
+      if (user !== state.user) return;
+      $("memory-status").textContent = res.ok ? "" : "Could not load the memories (" + res.status + ").";
+      if (res.ok) renderFacts(res.data.memories || []);
+    }).catch(function () { $("memory-status").textContent = "Could not reach the server."; });
+  }
+  function deleteOne(id, li, button) {
+    button.disabled = true;
+    api("DELETE", "/api/memories/" + encodeURIComponent(id) + "?user_id=" + encodeURIComponent(state.user)).then(function (res) {
+      if (res.ok || res.status === 404) {
+        li.remove();
+        showEmptyState();
+        $("memory-status").textContent = res.ok ? "Deleted." : "That memory was already gone.";
+      } else {
+        button.disabled = false;
+        $("memory-status").textContent = "Could not delete it (" + res.status + ").";
+      }
+    }).catch(function () {
+      button.disabled = false;
+      $("memory-status").textContent = "Could not reach the server.";
+    });
+  }
+  $("refresh").addEventListener("click", loadMemories);
+  $("delall").addEventListener("click", function () { updateMemoryTexts(); $("confirm").hidden = false; $("confirm-no").focus(); });
+  $("confirm-no").addEventListener("click", function () { $("confirm").hidden = true; });
+  $("confirm-yes").addEventListener("click", function () {
+    var user = state.user;
+    $("confirm-yes").disabled = true;
+    api("DELETE", "/api/memories?user_id=" + encodeURIComponent(user)).then(function (res) {
+      $("confirm-yes").disabled = false;
+      $("confirm").hidden = true;
+      if (res.ok) {
+        $("facts").textContent = "";
+        showEmptyState();
+        $("memory-status").textContent = "Deleted " + res.data.deleted + " saved item(s) and the unprocessed chat messages.";
+      } else {
+        $("memory-status").textContent = "Could not delete (" + res.status + ").";
+      }
+    }).catch(function () {
+      $("confirm-yes").disabled = false;
+      $("memory-status").textContent = "Could not reach the server.";
+    });
+  });
+
+  updateMemoryTexts();
+  renderLog();
+})();
+</script>
+</body>
+</html>
