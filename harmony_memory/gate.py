@@ -7,7 +7,7 @@ import logging
 import re
 import sqlite3
 import uuid
-from typing import Optional
+from typing import Iterable, Optional
 
 from .config import (
     ABORT_INVALID_OUTPUT,
@@ -126,12 +126,16 @@ def apply_extraction_run(
     extraction: ExtractionOutput,
     *,
     failure_reason: Optional[str] = None,
+    forgotten_topics: Iterable[str] = (),
     max_facts_per_user: int = 50,
     max_deletes_per_run: int = 5,
 ) -> GateReport:
     """Validate candidates through the fail-closed gate and apply in one transaction.
 
     Never logs fact text; logs only IDs, keys, and dropped sensitive category counts.
+
+    forgotten_topics: topics (never text) of facts the user had forgotten earlier in this
+    conversation, in live chat. They act like the topics of a fact deleted in this same run.
     """
     report = GateReport(conversation_id=conversation_id, user_id=user_id)
 
@@ -304,14 +308,16 @@ def apply_extraction_run(
 
     # Forget backstop: a delete in this run must never be followed by a new fact on the same
     # topic. Drop any add/replace whose topics overlap (case-insensitively) the topics of a fact
-    # being deleted in this same run.
-    forgotten_topics = {
+    # being deleted in this same run, plus the topics of facts the user forgot earlier in this
+    # same conversation in live chat (forgotten_topics: topics only, never text).
+    forgotten = {
         t.strip().lower() for del_id in seen_delete_ids for t in existing_by_id[del_id].topics
     }
-    if forgotten_topics:
+    forgotten |= {t.strip().lower() for t in forgotten_topics if isinstance(t, str) and t.strip()}
+    if forgotten:
         kept_mutations: list[tuple[int, CandidateAction]] = []
         for idx, cand in valid_mutations:
-            if forgotten_topics & {t.strip().lower() for t in cand.topics}:
+            if forgotten & {t.strip().lower() for t in cand.topics}:
                 report.dropped_forget_overlap += 1
                 continue
             kept_mutations.append((idx, cand))

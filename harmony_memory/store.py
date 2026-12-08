@@ -5,8 +5,8 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from datetime import datetime, timezone
-from typing import Optional
+from datetime import datetime, timedelta, timezone
+from typing import Iterable, Optional
 
 from .models import Fact
 from .schema import get_connection, init_db
@@ -80,6 +80,14 @@ class FactStore:
     def close(self) -> None:
         self.conn.close()
 
+    # A store is one connection. The live chat opens one per call (`with FactStore(path) as store`)
+    # and closes it again, so several threads never share a connection.
+    def __enter__(self) -> "FactStore":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
     def reconnect(self) -> sqlite3.Connection:
         self.conn = get_connection(self.db_path)
         return self.conn
@@ -149,3 +157,154 @@ class FactStore:
             "processed": bool(row["processed"]),
             "other_speaker": bool(row["other_speaker"]),
         }
+
+    # ---- live chat: conversations and their messages ------------------------------------------
+    # A conversation row stays after its extraction (processed=1); its messages and forgotten
+    # topics are wiped as soon as the extraction has succeeded.
+
+    def start_conversation(self, conversation_id: str, user_id: str, started_at: str) -> None:
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO conversations "
+                "(conversation_id, user_id, started_at, processed, other_speaker, last_activity, ended) "
+                "VALUES (?, ?, ?, 0, 0, ?, 0)",
+                (conversation_id, user_id, started_at, started_at),
+            )
+
+    def get_conversation(self, conversation_id: str) -> Optional[dict[str, object]]:
+        """All state of one conversation (never its messages), or None."""
+        row = self.conn.execute(
+            "SELECT * FROM conversations WHERE conversation_id = ?", (conversation_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "conversation_id": row["conversation_id"],
+            "user_id": row["user_id"],
+            "started_at": row["started_at"],
+            "last_activity": row["last_activity"] or row["started_at"],
+            "processed": bool(row["processed"]),
+            "ended": bool(row["ended"]),
+            "other_speaker": bool(row["other_speaker"]),
+            "attempts": row["attempts"],
+            "last_failure": row["last_failure"],
+            "claimed_at": row["claimed_at"],
+            "forgotten_topics": list(json.loads(row["forgotten_topics"] or "[]")),
+        }
+
+    def append_message(self, conversation_id: str, user_id: str, role: str, content: str, now_iso: str) -> bool:
+        """Add a message to an open conversation of this user and note the activity time.
+        False if the conversation is not open (unknown, someone else's, ended or processed)."""
+        with self.conn:
+            cur = self.conn.execute(
+                "UPDATE conversations SET last_activity = ? "
+                "WHERE conversation_id = ? AND user_id = ? AND processed = 0 AND ended = 0",
+                (now_iso, conversation_id, user_id),
+            )
+            if cur.rowcount != 1:
+                return False
+            self.conn.execute(
+                "INSERT INTO messages (conversation_id, seq, role, content) "
+                "SELECT ?, COALESCE(MAX(seq), -1) + 1, ?, ? FROM messages WHERE conversation_id = ?",
+                (conversation_id, role, content, conversation_id),
+            )
+        return True
+
+    def get_messages(self, conversation_id: str) -> list[dict[str, str]]:
+        rows = self.conn.execute(
+            "SELECT role, content FROM messages WHERE conversation_id = ? ORDER BY seq ASC",
+            (conversation_id,),
+        ).fetchall()
+        return [{"role": r["role"], "content": r["content"]} for r in rows]
+
+    def count_messages(self, conversation_id: str) -> int:
+        return self.conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE conversation_id = ?", (conversation_id,)
+        ).fetchone()[0]
+
+    def mark_ended(self, conversation_id: str) -> None:
+        with self.conn:
+            self.conn.execute(
+                "UPDATE conversations SET ended = 1 WHERE conversation_id = ? AND processed = 0",
+                (conversation_id,),
+            )
+
+    def mark_other_speaker(self, conversation_id: str, user_id: str) -> None:
+        """Flag a conversation so that its extraction is skipped (the writer is not the owner)."""
+        with self.conn:
+            self.conn.execute(
+                "UPDATE conversations SET other_speaker = 1 "
+                "WHERE conversation_id = ? AND user_id = ? AND processed = 0",
+                (conversation_id, user_id),
+            )
+
+    def add_forgotten_topics(self, conversation_id: str, topics: Iterable[str]) -> None:
+        """Remember the topics (never the text) of a fact the user had forgotten in this chat."""
+        new = [t.strip().lower() for t in topics if isinstance(t, str) and t.strip()]
+        if not new:
+            return
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = self.conn.execute(
+                "SELECT forgotten_topics FROM conversations WHERE conversation_id = ?", (conversation_id,)
+            ).fetchone()
+            if row is None:
+                self.conn.rollback()
+                return
+            merged = list(json.loads(row["forgotten_topics"] or "[]"))
+            merged += [t for t in new if t not in merged]
+            self.conn.execute(
+                "UPDATE conversations SET forgotten_topics = ? WHERE conversation_id = ?",
+                (json.dumps(merged), conversation_id),
+            )
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+
+    def claim_conversation(self, conversation_id: str, now_iso: str, stale_seconds: float) -> bool:
+        """Take the right to extract this conversation: True for exactly one caller at a time.
+        A claim older than stale_seconds (a crashed process) can be taken over."""
+        now = parse_iso(now_iso)
+        cutoff = (now - timedelta(seconds=stale_seconds)).isoformat()
+        with self.conn:
+            cur = self.conn.execute(
+                "UPDATE conversations SET claimed_at = ? "
+                "WHERE conversation_id = ? AND processed = 0 AND (claimed_at IS NULL OR claimed_at <= ?)",
+                (now.isoformat(), conversation_id, cutoff),
+            )
+        return cur.rowcount == 1
+
+    def record_failure(self, conversation_id: str, reason: str) -> None:
+        """An extraction failed: keep the messages, count the attempt, give the claim back."""
+        with self.conn:
+            self.conn.execute(
+                "UPDATE conversations SET attempts = attempts + 1, last_failure = ?, claimed_at = NULL "
+                "WHERE conversation_id = ? AND processed = 0",
+                (reason[:80], conversation_id),
+            )
+
+    def finish_conversation(self, conversation_id: str) -> None:
+        """Its extraction succeeded: wipe the messages and the forgotten topics (secure_delete is on)."""
+        with self.conn:
+            self.conn.execute("DELETE FROM messages WHERE conversation_id = ?", (conversation_id,))
+            self.conn.execute(
+                "UPDATE conversations SET ended = 1, forgotten_topics = '[]', claimed_at = NULL, "
+                "last_failure = NULL WHERE conversation_id = ?",
+                (conversation_id,),
+            )
+
+    def list_unprocessed(self, user_id: Optional[str] = None) -> list[dict[str, object]]:
+        """Conversations whose extraction has not succeeded yet, oldest first (no messages)."""
+        if user_id is None:
+            rows = self.conn.execute(
+                "SELECT conversation_id FROM conversations WHERE processed = 0 ORDER BY started_at, conversation_id"
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT conversation_id FROM conversations WHERE processed = 0 AND user_id = ? "
+                "ORDER BY started_at, conversation_id",
+                (user_id,),
+            ).fetchall()
+        found = [self.get_conversation(r["conversation_id"]) for r in rows]
+        return [c for c in found if c is not None]
